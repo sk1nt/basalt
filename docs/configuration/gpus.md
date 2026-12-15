@@ -176,6 +176,7 @@ uses the same policy with or without this option. Spreading can require reading 
 
 Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
 state. When the router switches to another configured model, it waits for requests on every replica to finish.
+Detaching, attaching, promoting a replica, and loading another pack into a pool are [pool controls](pool.md).
 
 ## Shares
 
