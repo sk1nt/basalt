@@ -780,9 +780,20 @@ def main() -> int:
             m_obj.max_running_cards = None   # a single-GPU build carries one slot count, not the per-card list
             m_obj.gpu_mode = None            # a replica is one card: no pool, peer or split mode
             m_obj.gpu_share = None
+            card_slots = ctx.get("gpu_max_running", {}).get(gpu)
+            if card_slots is not None:
+                m_obj.max_running = card_slots   # this card's own slot count, not the pool's shared largest one
             try:
                 if m_obj.mock_engine:
-                    replica = build_model(m_obj, ctx["cfg"], logs, True, known)
+                    cfg = ctx["cfg"]
+                    if card_slots is not None:
+                        args = list(cfg["args"])
+                        if "--max-running" in args:
+                            args[args.index("--max-running") + 1] = str(card_slots)
+                        else:
+                            args += ["--max-running", str(card_slots)]
+                        cfg = {**cfg, "args": args}
+                    replica = build_model(m_obj, cfg, logs, True, known)
                     replica.gpu_indices = [gpu]
                     replica.gpu_index = gpu
                 else:
@@ -790,6 +801,11 @@ def main() -> int:
                     cfg = check_model(m_obj, file_engine, cli_engine, used, known, plan)
                     suffix = f"gpu-{gpu}"
                     args = list(cfg["args"])
+                    if card_slots is not None:
+                        if "--max-running" in args:
+                            args[args.index("--max-running") + 1] = str(card_slots)
+                        else:
+                            args += ["--max-running", str(card_slots)]
                     where = flag_value(args, "--conversation-cache-dir")
                     if where:
                         args += ["--conversation-cache-dir", str(Path(where) / f"{suffix}-g{generation}")]
@@ -845,9 +861,15 @@ def main() -> int:
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
                 replica.on_loaded = announcer(replica, m)
             if pool:
+                if isinstance(cfgs[i].get("max_running_cards"), list):
+                    gpu_max_running = {r.gpu_index: count for r, count in zip(replicas, cfgs[i]["max_running_cards"])}
+                elif isinstance(getattr(m, "max_running_cards", None), list):
+                    gpu_max_running = {r.gpu_index: count for r, count in zip(replicas, m.max_running_cards)}
+                else:
+                    gpu_max_running = {}
                 build_ctx[s] = {"m": m, "file_engine": file_engine, "cli_engine": cli_engine, "used": used,
                                 "known": known, "logs": logs, "cfg": cfgs[i], "shared_sleep": shared_sleep,
-                                "multi": multi}
+                                "multi": multi, "gpu_max_running": gpu_max_running}
                 if m.model:
                     router.pool_pack[s] = router.pool_origin_pack[s] = os.path.realpath(m.model)
                 router.pool_ram_share[s] = configs[0].get("ram_table_share")

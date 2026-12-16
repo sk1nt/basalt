@@ -28,35 +28,39 @@ def page_routes(router, shared):
             if svc is None:
                 self._json(404, {"error": {"message": "model not found"}})
                 return
+            is_pool = svc in router.pools
+            base = router._report_base(svc) if is_pool else svc
+            view = base or svc
             try:
                 if not router.multi:
-                    svc.wait_load()                          # a load in progress is waited for, not refused
+                    view.wait_load()                          # a load in progress is waited for, not refused
             except (GpuBusy, EngineStuck, EngineDied) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
-            if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
+            pool_loaded = (base is not None and base.loaded()) if is_pool else svc.loaded()
+            if not pool_loaded and not getattr(view.engine, "unloaded", False) and not is_pool:
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
-            params = {names.get(k, k): v for k, v in svc.sampling_defaults.items()
+            params = {names.get(k, k): v for k, v in view.sampling_defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = -1
-            props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
-                     "total_slots": sum(r.slot_stats()["total"] for r in router.replicas_for(svc)),
-                     "model_alias": svc.model, "chat_template": svc.template.source,
-                     "modalities": {"vision": svc.vision is not None, "video": svc.video_on()},
-                     "models_autoload": hasattr(svc.engine, "restart"),
-                     "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}
-            if getattr(svc.engine, "model_path", None):
-                props["model_path"] = svc.engine.model_path
+            props = {"default_generation_settings": {"n_ctx": view.engine.max_context, "params": params},
+                     "total_slots": sum(r.slot_stats()["total"] for r in router.claimed_replicas(svc)),
+                     "model_alias": svc.model, "chat_template": view.template.source,
+                     "modalities": {"vision": view.vision is not None, "video": view.video_on()},
+                     "models_autoload": hasattr(view.engine, "restart"),
+                     "is_sleeping": not pool_loaded, "chat_template_caps": dict(view.dialect.caps)}
+            if getattr(view.engine, "model_path", None):
+                props["model_path"] = view.engine.model_path
             build = router.build()
             version = build["version"] if build else None
             if version:
                 props["build_info"] = "basalt " + str(version)
             # "video" only where a video can be read: image input on, a model that reads video, FFmpeg found
             props["basalt"] = {"version": str(version) if version else None,
-                               "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}
+                               "capabilities": list(CAPABILITIES) + (["video"] if view.video_on() else [])}
             self._json(200, props)
 
         def _control_body(self) -> bool:

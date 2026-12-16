@@ -178,22 +178,28 @@ class RouterPool:
     def pool_status(self, svc=None) -> dict:
         """One pool's state, or every pool's: generation, pack and each replica's card, state and load."""
         if svc is not None:
-            if svc not in self.pools:
-                raise KeyError(svc)
+            with self.cv:
+                if svc not in self.pools:
+                    raise KeyError(svc)
+                gen, pack, snap = (self.pool_generation.get(svc, 1), self.pool_pack.get(svc),
+                                   [(r, self.replica_state.get(r), dict(self.replica_meta[r]), self.in_flight[r])
+                                    for r in self.pools[svc]])
             return {"model": svc.model,
-                    "generation": self.pool_generation.get(svc, 1),
-                    "pack": self.pool_pack.get(svc),
-                    "replicas": [{"gpu": self.replica_meta[r]["gpu"],
-                                  "state": self.replica_state.get(r),
-                                  "in_flight": self.in_flight[r],
+                    "generation": gen,
+                    "pack": pack,
+                    "replicas": [{"gpu": meta["gpu"],
+                                  "state": state,
+                                  "in_flight": in_flight,
                                   "loaded": r.loaded(),
                                   "asleep": getattr(r.engine, "asleep", False) is True,
-                                  "pack": self.replica_meta[r]["pack"],
-                                  "generation": self.replica_meta[r]["generation"],
+                                  "pack": meta["pack"],
+                                  "generation": meta["generation"],
                                   "slots": self._replica_slots(r),
-                                  "error": self.replica_meta[r]["error"]}
-                                 for r in self.pools[svc]]}
-        return {"pools": [self.pool_status(s) for s in self.pools]}
+                                  "error": meta["error"]}
+                                 for r, state, meta, in_flight in snap]}
+        with self.cv:
+            pools = list(self.pools)
+        return {"pools": [self.pool_status(s) for s in pools]}
 
     def pool_detach(self, svc, gpu: int, *, sleep: bool = False, wait: bool = True, timeout_s: float = 60.0,
                     force: bool = False) -> dict:
@@ -247,15 +253,19 @@ class RouterPool:
         """Put a card back: wake or load the replica it holds, or build a new one from `pack` (staged unless it is
         the pool's current pack and not staged). `promote` makes a staged candidate the pool's active pack at once."""
         t0 = time.monotonic()
-        _, r = self._find_pool_replica(svc, gpu)
-        cur_pack = self.pool_pack.get(svc)
-        cur = os.path.realpath(cur_pack) if cur_pack else None
-        if pack is None and cur_pack is not None and self.pool_builder is not None:
-            r_pack = self.replica_meta[r].get("pack")
-            if r_pack is not None and os.path.realpath(r_pack) != cur:
-                pack = cur_pack                    # a failed promote's old replica rolls onto the pool's new pack
+        with self.cv:
+            _, r = self._find_pool_replica(svc, gpu)
+            cur_pack = self.pool_pack.get(svc)
+            cur = os.path.realpath(cur_pack) if cur_pack else None
+            if pack is None and cur_pack is not None and self.pool_builder is not None:
+                r_pack = self.replica_meta[r].get("pack")
+                if r_pack is not None and os.path.realpath(r_pack) != cur:
+                    pack = cur_pack                # a failed promote's old replica rolls onto the pool's new pack
         resolved = self._validate_dynamic_pack(svc, pack) if pack is not None else None
         with self.cv:
+            _, r = self._find_pool_replica(svc, gpu)
+            cur_pack = self.pool_pack.get(svc)
+            cur = os.path.realpath(cur_pack) if cur_pack else None
             state = self.replica_state.get(r)
             if state not in (REPLICA_DETACHED, REPLICA_FAILED):
                 raise ModelBusy(f"GPU {gpu} is {state}; detach it before attaching")
@@ -298,8 +308,9 @@ class RouterPool:
                     if target == REPLICA_ACTIVE:
                         self.active[svc] = None
             else:
-                cand_gen = max([self.pool_generation.get(svc, 1),
-                                *(self.replica_meta[x]["generation"] for x in self.pools[svc])]) + 1
+                with self.cv:
+                    cand_gen = max([self.pool_generation.get(svc, 1),
+                                    *(self.replica_meta[x]["generation"] for x in self.pools[svc])]) + 1
                 ram_share = f"pool-{os.getpid()}-g{cand_gen}-{secrets.token_hex(4)}"
                 cand = self.pool_builder(svc, gpu, resolved, cand_gen, ram_share)
                 try:
@@ -373,20 +384,30 @@ class RouterPool:
                     self.cv.notify_all()
                 failed[old_gpu] = str(e)
                 continue
-            if self.cache is not None:
-                with self.park_lock:
-                    if old_r in self.cache:
-                        self.cache.take(old_r)
-            old_r.unload()
+            try:
+                if self.cache is not None:
+                    with self.park_lock:
+                        if old_r in self.cache:
+                            self.cache.take(old_r)
+                old_r.unload()
+            except Exception as e:  # noqa: BLE001 - a card that will not unload stays failed; the rest serve
+                with self.cv:
+                    self.replica_state[old_r] = REPLICA_FAILED
+                    self.replica_meta[old_r]["error"] = str(e)
+                    self.cv.notify_all()
+                failed[old_gpu] = str(e)
+                continue
             if roll and self.pool_builder is not None:
+                repl = None
                 try:
                     repl = self.pool_builder(svc, old_gpu, cand_pack, cand_gen, cand_ram)
                     repl.load()
                 except Exception as e:  # noqa: BLE001 - one card that will not roll stays failed; the rest serve
-                    try:
-                        repl.unload()
-                    except Exception:  # noqa: BLE001 - a replacement that will not end is only a log line
-                        pass
+                    if repl is not None:
+                        try:
+                            repl.unload()
+                        except Exception:  # noqa: BLE001 - a replacement that will not end is only a log line
+                            pass
                     with self.cv:
                         self.replica_state[old_r] = REPLICA_FAILED
                         self.replica_meta[old_r]["error"] = str(e)

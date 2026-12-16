@@ -93,6 +93,10 @@ class PoolEngine(ProcessEngine):
         self.asleep = False
         return {}
 
+    def trace(self):
+        self.events.append(("trace", self.name))
+        return {"path": f"/trace/{self.name}.json"}
+
     def discard(self):
         self.events.append(("discard", self.name))
         self.up, self.asleep = False, False
@@ -585,7 +589,7 @@ class SecurityGate(PoolBase):
         self.assertEqual(self.post("/v1/pool/detach", {"gpu": 1})[0], 200)
         code, body = self.post("/v1/pool/attach", {"gpu": 1, "pack": "/nowhere/at/all.basalt"})
         self.assertEqual((code, body["status"]), (200, REPLICA_STAGED))
-        self.assertEqual(self.built[-1]["pack"], "/nowhere/at/all.basalt")
+        self.assertEqual(self.built[-1]["pack"], os.path.realpath("/nowhere/at/all.basalt"))
 
 
 class FailedStage(PoolBase):
@@ -664,9 +668,9 @@ class RollingUpgrade(PoolBase):
         g0 = self.router.pools[self.primary][0]
         self.assertIsNot(g0, self.primary)
         self.assertIs(self.router.primary[g0], self.primary)
-        self.assertEqual(self.router.replica_meta[g0]["pack"], V2)
+        self.assertEqual(self.router.replica_meta[g0]["pack"], os.path.realpath(V2))
         self.assertEqual(self.router.replica_meta[g0]["ram_share"], rs_v2)
-        self.assertEqual(self.router.pool_pack[self.primary], V2)
+        self.assertEqual(self.router.pool_pack[self.primary], os.path.realpath(V2))
         self.assertEqual(self.router.pool_ram_share[self.primary], rs_v2)
         self.assertEqual(self.router.pool_generation[self.primary], 2)
         # zero dropped requests, and GPU 0's order: done, end, then the rolled engine's start
@@ -920,7 +924,7 @@ class Round2Regression(PoolBase):
             self.assertEqual(self.post("/v1/pool/detach", {"gpu": 1})[0], 200)
             code, body = self.post("/v1/pool/attach", {"gpu": 1, "pack": V1, "promote": True})
             self.assertEqual(code, 200, body)
-            self.assertEqual(self.router.pool_pack[self.primary], V1)
+            self.assertEqual(self.router.pool_pack[self.primary], os.path.realpath(V1))
             # an unrelated pack outside the allowed dir is still denied
             self.assertEqual(self.post("/v1/pool/detach", {"gpu": 1})[0], 200)
             code, body = self.post("/v1/pool/attach", {"gpu": 1, "pack": "/nowhere/x.basalt"})
@@ -1276,6 +1280,274 @@ class HealthPoolRegression(PoolBase):
         self.assertEqual((code, body["status"]), (200, "promoted"))
         self.assertIsInstance(body["elapsed_s"], float)
         self.assertGreaterEqual(body["elapsed_s"], 0)
+
+
+class LifecycleRegression(PoolBase):
+    """Round-4 fixes: a promote whose roll builder or unload fails fails only that card and keeps rolling, the pool
+    reports stay consistent under concurrent readers, /v1/models, /props and /v1/trace follow the report base, a fully
+    detached pool evicts no other loaded model, and the pool builder keeps each card's own slot count."""
+
+    def three_gpu_pool(self):
+        """Add a third replica on GPU 2 to the setUp pool, so a promote has two old replicas to roll."""
+        e2 = PoolEngine(self.tok, "A-g2", self.events, model_path=V1)
+        self.addCleanup(e2.release.set)
+        self.addCleanup(e2.gate.set)
+        self.addCleanup(e2.quit.set)
+        r2 = Service(e2, self.tok, ChatTemplate.from_file(TEMPLATE), model_name="A")
+        r2.gpu_index, r2.gpu_indices = 2, [2]
+        r2.share_model_state(self.primary)
+        self.router.pools[self.primary].append(r2)
+        self.router.replica_state[r2] = REPLICA_ACTIVE
+        self.router.replica_meta[r2] = {"gpu": 2, "pack": V1, "generation": 1, "ram_share": None,
+                                        "error": None, "sleep_detached": False, "op": 0}
+        self.router.primary[r2] = self.primary
+        self.router.engines.append(r2)
+        return e2, r2
+
+    def test_promote_roll_builder_error_does_not_unload_earlier_rolled_replica(self):
+        self.three_gpu_pool()
+        orig_builder = self.builder
+
+        def builder_gpu1_raises(primary, gpu, pack, generation, ram_share):
+            if gpu == 1:
+                raise ValueError("bad gpu1")
+            return orig_builder(primary, gpu, pack, generation, ram_share)
+
+        self.router.pool_builder = builder_gpu1_raises
+        self.router.allow_dynamic_models = True
+        self.load_all()
+        self.assertEqual(self.post("/v1/pool/detach", {"gpu": 2})[0], 200)
+        code, body = self.post("/v1/pool/attach", {"gpu": 2, "pack": V2, "stage": True})
+        self.assertEqual((code, body["status"]), (200, REPLICA_STAGED))
+        code, body = self.post("/v1/pool/promote", {"gpu": 2, "roll": True})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["rolled"], [0])
+        self.assertIn("1", body["failed"])               # JSON object keys are strings
+        self.assertIn("bad gpu1", body["failed"]["1"])
+        self.assertEqual(self.states(), {0: REPLICA_ACTIVE, 1: REPLICA_FAILED, 2: REPLICA_ACTIVE})
+        # GPU 0's rolled replica is still loaded: the builder error on GPU 1 did not unload it
+        g0 = self.router.pools[self.primary][0]
+        self.assertIsNot(g0, self.primary)
+        self.assertTrue(g0.loaded())
+
+    def test_promote_unload_failure_marks_failed_and_continues_rolling(self):
+        self.three_gpu_pool()
+        self.router.pool_builder = self.builder
+        self.router.allow_dynamic_models = True
+        self.load_all()
+
+        def stuck_unload(*args, **kwargs):
+            raise RuntimeError("stuck unload")
+
+        self.primary.unload = stuck_unload               # GPU 0's old replica refuses to end
+        self.assertEqual(self.post("/v1/pool/detach", {"gpu": 2})[0], 200)
+        code, body = self.post("/v1/pool/attach", {"gpu": 2, "pack": V2, "stage": True})
+        self.assertEqual((code, body["status"]), (200, REPLICA_STAGED))
+        code, body = self.post("/v1/pool/promote", {"gpu": 2, "roll": True})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["rolled"], [1])
+        self.assertIn("0", body["failed"])
+        self.assertIn("stuck unload", body["failed"]["0"])
+        self.assertEqual(self.states(), {0: REPLICA_FAILED, 1: REPLICA_ACTIVE, 2: REPLICA_ACTIVE})
+
+    def test_concurrent_pool_status_and_metrics_during_promote(self):
+        self.router.pool_builder = self.builder
+        self.router.allow_dynamic_models = True
+        self.load_all()
+        stop = threading.Event()
+        bad, errors = [], []
+
+        def hammer():
+            while not stop.is_set():
+                try:
+                    code, _, _ = self.get("/v1/pool")
+                    if code != 200:
+                        bad.append(("pool", code))
+                    code, _, _ = self.get("/metrics")
+                    if code != 200:
+                        bad.append(("metrics", code))
+                    self.router.metrics(self.primary, include_slots=True)
+                except Exception as e:                   # noqa: BLE001 - the point is that none escape
+                    errors.append(repr(e))
+
+        t = threading.Thread(target=hammer, daemon=True)
+        t.start()
+        try:
+            self.assertEqual(self.post("/v1/pool/detach", {"gpu": 1})[0], 200)
+            code, body = self.post("/v1/pool/attach", {"gpu": 1, "pack": V2, "stage": True})
+            self.assertEqual((code, body["status"]), (200, REPLICA_STAGED))
+            code, body = self.post("/v1/pool/promote", {"gpu": 1, "roll": True})
+            self.assertEqual(code, 200, body)
+        finally:
+            stop.set()
+            t.join(10)
+        self.assertEqual(bad, [])
+        self.assertEqual(errors, [])
+
+    def test_models_props_trace_follow_report_base_after_gpu0_detach_and_promote(self):
+        self.router.pool_builder = self.builder
+        self.router.allow_dynamic_models = True
+        self.load_all()
+        self.assertEqual(self.post("/v1/pool/detach", {"gpu": 0, "sleep": True})[0], 200)
+        # /v1/models reads the report base (GPU 1), not the sleep-detached GPU 0
+        status, body, _ = self.get("/v1/models")
+        self.assertEqual(status, 200)
+        row = body["data"][0]
+        self.assertEqual(row["id"], "A")
+        self.assertEqual(row["status"]["value"], "loaded")
+        self.assertFalse(row["asleep"])
+        # /props follows the same base: not sleeping, and slots only from the claimed GPU 1
+        status, props, _ = self.get("/props?model=A")
+        self.assertEqual(status, 200)
+        self.assertFalse(props["is_sleeping"])
+        self.assertEqual(props["total_slots"], self.replica.slot_stats()["total"])
+        # /v1/trace hits GPU 1's engine, not the detached GPU 0
+        code, body = self.post("/v1/trace", {})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body, {"path": "/trace/A-g1.json"})
+        self.assertIn(("trace", "A-g1"), self.events)
+        self.assertNotIn(("trace", "A-g0"), self.events)
+        # GPU 1 must be detached first: attach on an active replica returns 409
+        self.assertEqual(self.post("/v1/pool/detach", {"gpu": 1, "force": True})[0], 200)
+        # stage and promote gen-2 on GPU 1 with a bigger context, no roll
+        code, body = self.post("/v1/pool/attach", {"gpu": 1, "pack": V2, "stage": True})
+        self.assertEqual((code, body["status"]), (200, REPLICA_STAGED))
+        cand = self.built[-1]["svc"]
+        cand.engine.max_context = 8192
+        code, body = self.post("/v1/pool/promote", {"gpu": 1, "roll": False})
+        self.assertEqual((code, body["status"]), (200, "promoted"))
+        status, body, _ = self.get("/v1/models")
+        row = body["data"][0]
+        self.assertEqual(row["meta"]["n_ctx"], 8192)
+        self.assertEqual(row["context_length"], 8192)
+        status, props, _ = self.get("/props?model=A")
+        self.assertEqual(props["default_generation_settings"]["n_ctx"], 8192)
+
+    def test_fully_detached_pool_does_not_evict_other_loaded_model(self):
+        be = PoolEngine(self.tok, "B-g2", self.events, model_path="/packs/B.basalt")
+        self.addCleanup(be.release.set)
+        self.addCleanup(be.gate.set)
+        self.addCleanup(be.quit.set)
+        b = Service(be, self.tok, ChatTemplate.from_file(TEMPLATE), model_name="B")
+        b.gpu_index, b.gpu_indices = 2, [2]
+        router = self.serve_inline(Router([self.primary, b],
+                                          pools={self.primary: [self.primary, self.replica]}, max_loaded=1))
+        self.router = router
+        router.load(self.primary)
+        self.assertEqual(self.post("/v1/pool/detach", {"gpu": 0, "force": True})[0], 200)
+        self.assertEqual(self.post("/v1/pool/detach", {"gpu": 1, "force": True})[0], 200)
+        self.assertEqual(self.states(), {0: REPLICA_DETACHED, 1: REPLICA_DETACHED})
+        router.load(b)
+        code, body = self.chat("B")
+        self.assertEqual(code, 200, body)
+        self.assertIn("answer of B-g2", self.content(body))
+        self.assertIn(b, router.active)
+        code, body = self.chat("A")                      # a fully detached pool has no active replica to serve
+        self.assertEqual(code, 503, body)
+        self.assertIn("no active GPU replicas in pool", body["error"]["message"])
+        self.assertIn(b, router.active)                  # and it evicted nothing: B is still loaded
+        self.assertFalse(any(name == "B-g2" for kind, name in self.events if kind == "end"))
+
+    def test_pool_builder_preserves_per_card_max_running(self):
+        import io
+        import sys
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        import serve.server as server
+
+        with tempfile.TemporaryDirectory() as d:
+            model = Path(d) / "M_v1.basalt"
+            model.write_bytes(b"")                       # the launch check wants the file to exist
+            eng = Path(d) / "eng"
+            eng.write_bytes(b"")
+            argv = ["serve.server", "--model", str(model), "--engine-bin", str(eng), "--lazy",
+                    "--gpu-mode", "pool", "--gpu", "0,1", "--allow-dynamic-models", "--port", "0"]
+            captured, built, checked = {}, [], []
+
+            def fake_serve(router, **kw):
+                captured["router"] = router
+
+                class Dummy:
+                    server_address = ("127.0.0.1", 0)
+
+                    def serve_forever(self):
+                        pass
+
+                    def shutdown(self):
+                        pass
+
+                    def server_close(self):
+                        pass
+                return Dummy()
+
+            def fake_replica_configs(cfg):
+                return [{**cfg, "gpu": 0}, {**cfg, "gpu": 1}]
+
+            def fake_check_model(a, file_engine, cli_engine, used, known, plan):
+                checked.append(a)
+                return {"args": ["--serve"], "log": None, "items": [], "model_name": "M_v1",
+                        "start_lines": [], "engine_bin": str(eng), "max_running_cards": [16, 8]}
+
+            def fake_plan(engine_bin, path, gpu, words, mode=None, share=None):
+                return {"devices": str(gpu), "cards": [{"smi": int(gpu)}]}
+
+            def fake_build(a, cfg, logs, multi, known):
+                built.append((a, cfg))
+                engine = PoolEngine(self.tok, f"srv-g{len(built)}", self.events, model_path=a.model)
+                svc = Service(engine, self.tok, ChatTemplate.from_file(TEMPLATE), model_name="A")
+                svc.gpu_index = int(cfg.get("gpu", 0))
+                svc.gpu_indices = [svc.gpu_index]
+                return svc
+
+            done = threading.Event()
+            real_sleep = time.sleep
+
+            def fake_sleep(seconds):
+                if threading.current_thread() is not threading.main_thread():
+                    return real_sleep(seconds)
+                if done.is_set():
+                    raise KeyboardInterrupt
+                real_sleep(0.01)
+
+            def watch():
+                end = time.time() + 30
+                while time.time() < end:
+                    r = captured.get("router")
+                    if r is not None and r.pool_builder is not None and r.services and r.pools:
+                        real_sleep(0.1)                  # let register finish build_ctx before the loop is cut
+                        done.set()
+                        return
+                    real_sleep(0.01)
+                done.set()
+
+            with mock.patch.object(server, "model_plan", fake_plan), \
+                    mock.patch.object(server, "check_model", fake_check_model), \
+                    mock.patch.object(server, "build_model", fake_build):
+                with mock.patch.object(server, "serve", fake_serve), \
+                        mock.patch.object(server, "replica_configs", fake_replica_configs), \
+                        mock.patch.object(server, "engine_flags_of", return_value=set()), \
+                        mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(server.time, "sleep", fake_sleep):
+                    threading.Thread(target=watch, daemon=True).start()
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        code = server.main()
+                self.assertEqual(code, 0)
+                router = captured["router"]
+                router.stopping = False                  # main's shutdown stopped it; the pool routes still serve
+                for s in router.engines:
+                    s.stopping.clear()
+                svc0 = router.services[0]
+                self.assertEqual(len(router.pools[svc0]), 2)
+                m0 = built[0][0]                         # the original model settings, shared by every build
+                before = m0.max_running
+                router.pool_builder(svc0, 1, V2, 2, "share-2")
+                # the GPU 1 replica build sees its own slot count, not the pool's shared largest one
+                a, cfg = built[-1]
+                self.assertEqual(a.max_running, 8)
+                self.assertIn("--max-running", cfg["args"])
+                self.assertEqual(cfg["args"][cfg["args"].index("--max-running") + 1], "8")
+                self.assertEqual(checked[-1].max_running, 8)  # the replica's check_model call carried it too
+                self.assertEqual(m0.max_running, before)     # and the original settings were not mutated
 
 
 if __name__ == "__main__":

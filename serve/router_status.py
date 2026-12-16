@@ -16,7 +16,9 @@ class RouterStatus:
     def _slot_offsets(self, svc):
         offsets = {}
         start = 0
-        for replica in self.claimed_replicas(svc):
+        with self.cv:
+            claimed = self.claimed_replicas(svc)
+        for replica in claimed:
             offsets[replica] = start
             start += self._replica_slots(replica)
         return offsets
@@ -35,20 +37,26 @@ class RouterStatus:
         """Include the router queue for the console or only this model's turns for its Prometheus series. `combined`
         (the console, /metrics without a model): with several models loaded, the generation rate is all of theirs, and
         `live.models` and `loaded_requests` give each loaded model's own run and recent requests."""
-        base = self._report_base(svc)
+        with self.cv:
+            base = self._report_base(svc)
+            if base is not None and svc in self.pools:
+                others = [r for r in self.claimed_replicas(svc) if r is not base]
+                meta_snap = {r: (self.replica_state.get(r), self.in_flight.get(r, 0),
+                                 (self.replica_meta.get(r) or {}).get("generation", 1))
+                             for r in [base, *others]}
+                offsets = self._slot_offsets(svc)
         if base is None:                      # a pool with no claimed replica: the logical model's shell, unloaded
             m = self._unloaded_metrics(svc, include_slots)
         else:
             m = base.metrics(include_slots=True) if include_slots else base.metrics()
         if base is not None and svc in self.pools:
-            others = [r for r in self.claimed_replicas(svc) if r is not base]
             replicas = [m, *(r.metrics(include_slots=True) if include_slots else r.metrics() for r in others)]
             live = [r["live"] for r in replicas]
             m = {**m, "live": dict(m["live"])}
             m["replicas"] = [{"gpu": r.gpu_index, "state": state["state"], "queued": state["queued"],
                               "tok_s": state["tok_s"], "load": state["load"], "slots": state["slots"],
-                              "pool_state": self.replica_state.get(r), "in_flight": self.in_flight[r],
-                              "generation": self.replica_meta[r]["generation"]}
+                              "pool_state": meta_snap[r][0], "in_flight": meta_snap[r][1],
+                              "generation": meta_snap[r][2]}
                              for r, state in zip([base, *others], live)]
             lead = min(live, key=lambda r: LIVE_ORDER.index(r["state"]))
             m["live"].update(lead)
@@ -57,7 +65,6 @@ class RouterStatus:
             said = [r["preempted"] for r in live if r["preempted"] is not None]
             m["live"]["preempted"] = sum(said) if said else None
             # Keep each engine's slot identity in history and use pool-wide slot numbers for display.
-            offsets = self._slot_offsets(svc)
             if include_slots:
                 m["slots"] = [row for replica, snapshot in zip([base, *others], replicas)
                               for row in self._rows_at(snapshot["slots"], offsets[replica])]

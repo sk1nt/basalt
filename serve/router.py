@@ -290,11 +290,22 @@ class Router(RouterPool, RouterStatus):
         return [self._row(svc) for svc in self.services]
 
     def _row(self, svc) -> dict:
-        model = svc.model_entry()
-        if svc in self.pools and any(r.loading for r in self.claimed_replicas(svc)):
-            model["status"] = {"value": "loading"}
-        elif svc in self.pools and any(r.loaded() for r in self.claimed_replicas(svc)):
-            model["status"] = {"value": "loaded"}
+        if svc in self.pools:
+            base = self._report_base(svc)
+            claimed = self.claimed_replicas(svc)
+            model = (base or svc).model_entry()
+            model["id"] = svc.model
+            model["created"] = int(svc.started_at)
+            if any(r.loading for r in claimed):
+                model["status"] = {"value": "loading"}
+            elif any(r.loaded() for r in claimed):
+                model["status"] = {"value": "loaded"}
+            else:
+                model["status"] = {"value": "unloaded"}
+            model["asleep"] = bool(any(r.loaded() for r in claimed)) and all(
+                getattr(r.engine, "asleep", False) is True for r in claimed if r.loaded())
+        else:
+            model = svc.model_entry()
         why = self.errors.get(id(svc))
         if why and model["status"]["value"] == "unloaded":
             model["status"] = {"value": "failed", "error": why}
@@ -354,6 +365,8 @@ class Router(RouterPool, RouterStatus):
                 turn.state, turn.error = FAILED, ServerPaused("the server is paused; POST /wake to serve requests again")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
+            elif generation and svc in self.pools and not self.active_replicas(svc):
+                turn.state, turn.error = FAILED, GpuBusy("no active GPU replicas in pool")
             elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue) and self._has_slot(turn):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
@@ -666,7 +679,9 @@ class Router(RouterPool, RouterStatus):
 
     def trace(self):
         """POST /v1/trace: the shown model's flight recorder dump."""
-        return self.shown().trace()
+        shown = self.shown()
+        target = self._report_base(shown) or shown
+        return target.trace()
 
     def clear_cache(self) -> dict:
         """POST /v1/cache/clear: every loaded model's engine empties its conversation cache. The totals are over the
