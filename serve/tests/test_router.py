@@ -1,6 +1,7 @@
 """Several models behind one server: routing by name, swaps by process, turns under mixed traffic, failed loads."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
@@ -477,9 +478,65 @@ class PoolRouting(Base):
             return replica_chosen
 
         self.assertIs(visit(10.0, "s1"), primary)
-        self.assertIs(visit(100.0, "s2"), replica)
+        self.assertIs(visit(25.0, "s2"), replica)
         self.router.pool_session_cursors[primary] = 1
-        self.assertIs(visit(150.0, "s3"), primary)  # s1 expired, s2 still active
+        self.assertIs(visit(45.0, "s3"), primary)  # s1 expired (35s > 30s), s2 still active (20s < 30s)
+
+    def test_secondary_busy_spills_sticky_session_to_idle_primary(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch = 6
+        replica.engine.batch = 2
+
+        def join(session=None):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        # Pin s1 and s2 onto the replica directly (session keys are hashed in join()).
+        def pin(session):
+            key = hashlib.blake2b(session.encode(), digest_size=16).digest()
+            self.router.pool_sessions[primary][key] = replica
+            self.router.pool_session_seen[primary][key] = time.monotonic()
+        pin("s1")
+        pin("s2")
+
+        solo = join("s1")
+        self.assertIs(solo.replica, replica)  # solo follow-up stays on the replica
+        self.router.leave(solo)
+
+        busy = join("s1")
+        self.assertIs(busy.replica, replica)
+        self.assertEqual(self.router.in_flight[replica], 1)
+        self.assertEqual(self.router.in_flight[primary], 0)
+        spilled = join("s2")
+        self.assertIs(spilled.replica, primary)
+        self.assertIs(self.router.pool_sessions[primary][hashlib.blake2b("s2".encode(), digest_size=16).digest()], primary)
+        self.router.leave(busy)
+        self.router.leave(spilled)
+
+    def test_thermal_warm_migrates_sticky_session_to_cool_replica(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+
+        def join(session):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        # Pin s1 onto the replica (GPU 1) directly (session keys are hashed in join()).
+        key = hashlib.blake2b("s1".encode(), digest_size=16).digest()
+        self.router.pool_sessions[primary][key] = replica
+        self.router.pool_session_seen[primary][key] = time.monotonic()
+        self.assertEqual(self.router.in_flight[replica], 0)
+        self.assertEqual(self.router.in_flight[primary], 0)
+        self.assertEqual(self.router.thermal_backoff_until, {})
+        with mock.patch("serve.router.time.monotonic", return_value=100.0):
+            self.router._thermal_update({0: (40, ""), 1: (75, "")}, now=100.0)
+            turn = self.router.join(primary, generation=True, session="s1")
+            self.assertTrue(self.router.wait(turn, 5))
+            self.assertIs(turn.replica, primary)
+            self.router.leave(turn)
 
     def test_leave_refreshes_session_activity_timestamp(self):
         primary = self.svcs["A"]

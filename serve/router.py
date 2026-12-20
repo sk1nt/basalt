@@ -52,7 +52,7 @@ GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models ar
 
 POOL_SESSION_LIMIT = 1024
 POOL_PREFIX_LIMIT = 16
-POOL_SESSION_ACTIVE_S = 120.0   # window during which a pinned session counts as recently active on its replica
+POOL_SESSION_ACTIVE_S = 30.0   # window during which a pinned session counts as recently active on its replica
 POOL_IDLE_RESET_S = 60.0        # quiet window after which anonymous spread cursor resets to GPU 0
 THERMAL_OK, THERMAL_WARM, THERMAL_HOT, THERMAL_CRIT = "ok", "warm", "hot", "critical"
 THERMAL_WARM_C = 74
@@ -1033,6 +1033,18 @@ class Router(RouterPool, RouterStatus):
         pref_blocked = self._replica_thermal_blocked(preferred, now)
         least_blocked = self._replica_thermal_blocked(least, now)
         if pref_blocked and not least_blocked:
+            return False
+        # Migrate sticky turns off a warmer replica onto a cooler replica that has room.
+        if (not least_blocked
+                and self._replica_thermal_rank(preferred, now) > self._replica_thermal_rank(least, now)
+                and self.in_flight[least] < self._effective_slots(least)):
+            return False
+        # Don't stack concurrent sessions onto a smaller-slot secondary replica (e.g. GPU 1 @ 2 slots)
+        # while a larger primary replica (e.g. GPU 0 @ 6 slots) is completely idle.
+        if (not least_blocked
+                and self._effective_slots(preferred) < self._effective_slots(least)
+                and self.in_flight[preferred] >= 1
+                and self.in_flight[least] == 0):
             return False
         if self.in_flight[preferred] < self._effective_slots(preferred):
             return True
