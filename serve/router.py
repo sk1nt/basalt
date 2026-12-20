@@ -52,6 +52,18 @@ GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models ar
 
 POOL_SESSION_LIMIT = 1024
 POOL_PREFIX_LIMIT = 16
+POOL_SESSION_ACTIVE_S = 120.0   # window during which a pinned session counts as recently active on its replica
+POOL_IDLE_RESET_S = 60.0        # quiet window after which anonymous spread cursor resets to GPU 0
+THERMAL_OK, THERMAL_WARM, THERMAL_HOT, THERMAL_CRIT = "ok", "warm", "hot", "critical"
+THERMAL_WARM_C = 74
+THERMAL_WARM_CLEAR_C = 70
+THERMAL_HOT_C = 78
+THERMAL_HOT_CLEAR_C = 72
+THERMAL_CRIT_C = 82
+THERMAL_CRIT_HOLD_S = 5.0
+THERMAL_BACKOFF_MIN_S = 1.5
+THERMAL_BACKOFF_MAX_S = 5.0
+THERMAL_HOLD_POLL_S = 1.0
 POOL_PREFIX_CHARS = 4096
 
 
@@ -131,7 +143,16 @@ class Router(RouterPool, RouterStatus):
         self.forced_in_flight = collections.Counter()
         self.pool_sessions = collections.defaultdict(collections.OrderedDict)
         self.pool_session_cursors = collections.defaultdict(int)
+        self.pool_session_seen = collections.defaultdict(dict)
+        self.pool_anon_cursors = collections.defaultdict(int)
+        self.pool_last_anon_grant = collections.defaultdict(float)
         self.pool_prefixes = collections.defaultdict(lambda: collections.deque(maxlen=POOL_PREFIX_LIMIT))
+        self.thermal_temp: dict[int, float] = {}
+        self.thermal_throttle: dict[int, str] = {}
+        self.thermal_state: dict[int, str] = {}
+        self.thermal_crit_since: dict[int, float] = {}
+        self.thermal_backoff_until: dict[int, float] = {}
+        self._thermal_detaching: set[tuple[int, int]] = set()
         self.cache = ModelCache(cache_mib) if cache_mib else None
         self.ram_floor_mib = ram_floor_mib
         self.park_lock = threading.RLock()              # the cache's books and the engines it ends
@@ -377,7 +398,9 @@ class Router(RouterPool, RouterStatus):
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
             elif generation and svc in self.pools and not self.active_replicas(svc):
                 turn.state, turn.error = FAILED, GpuBusy("no active GPU replicas in pool")
-            elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue) and self._has_slot(turn):
+            elif (not self._held_back(svc) and not any(t.svc is svc for t in self.queue)
+                  and self._has_slot(turn)
+                  and (not generation or self._has_admittable_replica(svc, time.monotonic()))):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
                 self.refused["full"] += 1
@@ -441,6 +464,16 @@ class Router(RouterPool, RouterStatus):
                     self.in_flight[turn.replica] -= 1
                     if turn.forced:
                         self.forced_in_flight[turn.svc] -= 1
+                    if turn.session and turn.session in self.pool_sessions[turn.svc]:
+                        self.pool_session_seen[turn.svc][turn.session] = time.monotonic()
+                    gpu = self._replica_gpu(turn.replica)
+                    if self.thermal_state.get(gpu, THERMAL_OK) == THERMAL_WARM:
+                        self.thermal_backoff_until[gpu] = max(
+                            self.thermal_backoff_until.get(gpu, 0.0),
+                            time.monotonic() + self._thermal_backoff_s(gpu),
+                        )
+                    if self.queue:
+                        self._start_worker()
             elif turn.state == WAITING:
                 self.queue.remove(turn)
             turn.state = LEFT
@@ -720,7 +753,10 @@ class Router(RouterPool, RouterStatus):
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
+            def _tick():
+                note_peaks(self)
+                self._thermal_tick()
+            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=_tick)
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
 
@@ -762,42 +798,76 @@ class Router(RouterPool, RouterStatus):
             if not active:
                 turn.state, turn.error = FAILED, GpuBusy("no active GPU replicas in pool")
                 return
+            now = time.monotonic()
             pool = list(active)
-            new_session = bool(turn.session and turn.session not in self.pool_sessions[turn.svc])
+            active_set = set(pool)
+            sessions = self.pool_sessions[turn.svc]
+            seen = self.pool_session_seen[turn.svc]
+            cutoff = now - POOL_SESSION_ACTIVE_S
+            recent_by_replica = collections.Counter()
+            for sk, rep in sessions.items():
+                if seen.get(sk, 0.0) >= cutoff and rep in active_set:
+                    recent_by_replica[rep] += 1
+            if all(self.in_flight[r] == 0 and recent_by_replica[r] == 0 for r in pool):
+                self.pool_session_cursors[turn.svc] = 0
+            if (not turn.session and self.pool_spread
+                    and all(self.in_flight[r] == 0 for r in pool)
+                    and (not self.pool_last_anon_grant[turn.svc]
+                         or now - self.pool_last_anon_grant[turn.svc] >= POOL_IDLE_RESET_S)):
+                self.pool_anon_cursors[turn.svc] = 0
+            preferred = sessions.get(turn.session) if turn.session else None
+            if preferred is not None and preferred not in active_set:
+                sessions.pop(turn.session, None)     # its replica left the pool: the session starts over
+                seen.pop(turn.session, None)
+                preferred = None
+            new_session = bool(turn.session and preferred is None)
             if new_session:
                 # Rotate a local sequence so unseen sessions alternate across equal active replicas.
                 cursor = self.pool_session_cursors[turn.svc] % len(pool)
-                active = pool[cursor:] + pool[:cursor]
-            # The least loaded replica: one with a free slot, then one reading no prompt (an engine reads one prompt
-            # at a time, so a turn sent to a reading card waits for that read whatever slots are free), then by how
-            # full it is (requests over its slots), so a card with fewer slots ("max-running": "16,8") gets its share
-            # and not half; ties go to the one with more slots.
-            reading = {r: self._reading(r) for r in active}
-            least = min(active, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
-                                                 self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
+                candidates = pool[cursor:] + pool[:cursor]
+            elif not turn.session and self.pool_spread:
+                cursor = self.pool_anon_cursors[turn.svc] % len(pool)
+                candidates = pool[cursor:] + pool[:cursor]
+            else:
+                candidates = pool
+            # The least loaded replica: the coolest first (thermal rank), then one with a free slot, then one reading
+            # no prompt (an engine reads one prompt at a time, so a turn sent to a reading card waits for that read
+            # whatever slots are free), then by how full it is (requests over its slots) and recently active pinned
+            # sessions over its slots, so a card with fewer slots ("max-running": "6,2") gets its share and not half;
+            # ties go to the one with more slots.
+            reading = {r: self._reading(r) for r in candidates}
+            least = min(candidates, key=lambda r: (self._replica_thermal_rank(r, now),
+                                                   self.in_flight[r] >= self._effective_slots(r), reading[r] > 0,
+                                                   self.in_flight[r] / self._effective_slots(r),
+                                                   recent_by_replica[r] / self._effective_slots(r),
+                                                   -self._effective_slots(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
                 preferred = sessions.get(turn.session)
-                if preferred is not None and preferred not in active:
+                if preferred is not None and preferred not in candidates:
                     sessions.pop(turn.session, None)     # its replica left the pool: the session starts over
                     preferred = None
             elif turn.prefix:
                 def affinity(replica):
+                    busy, eff = self.in_flight[replica], self._effective_slots(replica)
+                    rank = self._replica_thermal_rank(replica, now)
+                    load = busy / eff
+                    idle = not reading[replica]
+                    room = busy < eff
+                    recent = recent_by_replica[replica] / eff
                     length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
-                    busy, idle = self.in_flight[replica], not reading[replica]
-                    room = busy < self._replica_slots(replica)
-                    return (room, idle, -busy, length) if self.pool_spread else (length, idle, -busy)
+                    return (-rank, room, idle, -load, length, -recent, eff) if self.pool_spread else (-rank, length, idle, -load, -recent, eff)
 
-                best, candidate = max(((affinity(r), r) for r in active), key=lambda item: item[0])
+                best, candidate = max(((affinity(r), r) for r in candidates), key=lambda item: item[0])
                 if self.pool_spread:
                     least = candidate
-                elif best[0] and not (reading[candidate] and not reading[least]):
+                elif best[1] and not (reading[candidate] and not reading[least]):
                     # a prompt head is a weak hint of where the K/V sits: it does not hold a turn behind a read
                     # while a card that reads nothing has room
                     preferred = candidate
             turn.replica = least
-            if preferred is not None and self._affinity_takes(preferred, least):
+            if preferred is not None and self._affinity_takes(preferred, least, now):
                 turn.replica = preferred
             if turn.session:
                 if new_session:
@@ -805,13 +875,19 @@ class Router(RouterPool, RouterStatus):
                     self.pool_session_cursors[turn.svc] = (pool.index(turn.replica) + 1) % len(pool)
                 sessions[turn.session] = turn.replica
                 sessions.move_to_end(turn.session)
+                seen[turn.session] = now
                 if len(sessions) > POOL_SESSION_LIMIT:
-                    sessions.popitem(last=False)
-            elif turn.prefix:
-                recent = self.pool_prefixes[turn.replica]
-                if turn.prefix in recent:
-                    recent.remove(turn.prefix)
-                recent.append(turn.prefix)
+                    evicted, _ = sessions.popitem(last=False)
+                    seen.pop(evicted, None)
+            else:
+                if self.pool_spread:
+                    self.pool_anon_cursors[turn.svc] = (pool.index(turn.replica) + 1) % len(pool)
+                    self.pool_last_anon_grant[turn.svc] = now
+                if turn.prefix:
+                    recent = self.pool_prefixes[turn.replica]
+                    if turn.prefix in recent:
+                        recent.remove(turn.prefix)
+                    recent.append(turn.prefix)
         if turn.generation and turn.holds:
             self.in_flight[turn.replica] += 1
             if turn.forced:
@@ -822,13 +898,145 @@ class Router(RouterPool, RouterStatus):
         if turn.svc in self.active:
             self.active.move_to_end(turn.svc)          # the most recently used
 
-    def _affinity_takes(self, preferred, least) -> bool:
-        """Whether the replica a session or a prompt head prefers takes the turn from the least loaded one. It does
-        while it has a free slot; once it is full the turn goes to a sibling with room. A turn is granted only while
-        some replica has room (`_has_slot`), so it is never bound to a full card while another one idles."""
-        if self.in_flight[preferred] < self._replica_slots(preferred):
+    def _replica_gpu(self, r) -> int:
+        return int(getattr(r, "gpu_index", 0) or 0)
+
+    def _read_thermal_samples(self) -> dict[int, tuple[float | None, str]]:
+        try:
+            tel = getattr(self.shared, "telemetry", None)
+            if tel is None:
+                return {}
+            gpus = tel.snapshot()["now"]["gpus"]
+        except Exception:
+            return {}
+        return {g["index"]: (g.get("temp"), g.get("throttle") or "") for g in gpus
+                if isinstance(g.get("index"), int)}
+
+    def _thermal_backoff_s(self, gpu: int) -> float:
+        temp = self.thermal_temp.get(gpu, THERMAL_WARM_C)
+        frac = (temp - THERMAL_WARM_C) / (THERMAL_HOT_C - THERMAL_WARM_C)
+        return min(THERMAL_BACKOFF_MAX_S, max(THERMAL_BACKOFF_MIN_S,
+                                              THERMAL_BACKOFF_MIN_S + frac * (THERMAL_BACKOFF_MAX_S - THERMAL_BACKOFF_MIN_S)))
+
+    def _thermal_update(self, samples: dict[int, tuple[float | None, str]], now: float | None = None) -> None:
+        if now is None:
+            now = time.monotonic()
+        detaches = []
+        wake = False
+        with self.cv:
+            for gpu, (temp, throttle) in samples.items():
+                if temp is None:
+                    continue
+                thr = throttle or ""
+                self.thermal_temp[gpu] = temp
+                self.thermal_throttle[gpu] = thr
+                prev = self.thermal_state.get(gpu, THERMAL_OK)
+                hw_hot = "hardware thermal" in thr.lower()
+                sw_warm = "thermal" in thr.lower()
+                if temp >= THERMAL_CRIT_C:
+                    since = self.thermal_crit_since.setdefault(gpu, now)
+                    new = THERMAL_CRIT if now - since >= THERMAL_CRIT_HOLD_S else THERMAL_HOT
+                else:
+                    self.thermal_crit_since.pop(gpu, None)
+                    if temp >= THERMAL_HOT_C or hw_hot or (prev in (THERMAL_HOT, THERMAL_CRIT) and temp > THERMAL_HOT_CLEAR_C):
+                        new = THERMAL_HOT
+                    elif temp >= THERMAL_WARM_C or sw_warm or (prev == THERMAL_WARM and temp > THERMAL_WARM_CLEAR_C):
+                        new = THERMAL_WARM
+                    else:
+                        new = THERMAL_OK
+                if new == THERMAL_OK:
+                    self.thermal_backoff_until.pop(gpu, None)
+                if new != prev:
+                    self.thermal_state[gpu] = new
+                    wake = True
+                    print(tagged("thermal", f"GPU {gpu}: {prev} -> {new} ({temp:g} C)"), flush=True)
+                if new == THERMAL_CRIT and prev != THERMAL_CRIT:
+                    for svc in list(self.pools):
+                        active = self.active_replicas(svc)
+                        if len(active) > 1 and any(self._replica_gpu(r) == gpu for r in active):
+                            key = (id(svc), gpu)
+                            if key not in self._thermal_detaching:
+                                self._thermal_detaching.add(key)
+                                detaches.append((svc, gpu, key))
+            if any(until <= now for until in self.thermal_backoff_until.values()):
+                wake = True
+            if wake:
+                self.cv.notify_all()
+                if self.queue:
+                    self._start_worker()
+        for svc, gpu, key in detaches:
+            try:
+                print(tagged("thermal", f"GPU {gpu}: critical sustained, auto-detaching from {svc.model}"), flush=True)
+                self.pool_detach(svc, gpu, wait=False)
+            except Exception as e:
+                print(tagged("thermal", f"GPU {gpu}: auto-detach failed: {e}"), flush=True)
+            finally:
+                with self.cv:
+                    self._thermal_detaching.discard(key)
+
+    def _thermal_tick(self) -> None:
+        self._thermal_update(self._read_thermal_samples())
+
+    def _replica_thermal_blocked(self, r, now: float) -> bool:
+        gpu = self._replica_gpu(r)
+        st = self.thermal_state.get(gpu, THERMAL_OK)
+        if st in (THERMAL_HOT, THERMAL_CRIT):
             return True
-        return self.in_flight[least] >= self._replica_slots(least)
+        if now < self.thermal_backoff_until.get(gpu, 0.0):
+            return True
+        if st == THERMAL_WARM and self.in_flight[r] >= 1:
+            return True
+        return False
+
+    def _replica_thermal_rank(self, r, now: float) -> int:
+        gpu = self._replica_gpu(r)
+        st = self.thermal_state.get(gpu, THERMAL_OK)
+        if st in (THERMAL_HOT, THERMAL_CRIT):
+            return 3
+        if now < self.thermal_backoff_until.get(gpu, 0.0) or (st == THERMAL_WARM and self.in_flight[r] >= 1):
+            return 2
+        if st == THERMAL_WARM:
+            return 1
+        return 0
+
+    def _effective_slots(self, r) -> int:
+        return 1 if self.thermal_state.get(self._replica_gpu(r), THERMAL_OK) == THERMAL_WARM else self._replica_slots(r)
+
+    def _has_admittable_replica(self, svc, now: float) -> bool:
+        if svc in self.pools:
+            return any(not self._replica_thermal_blocked(r, now) for r in self.active_replicas(svc))
+        return not self._replica_thermal_blocked(svc, now)
+
+    def _next_thermal_wait_s(self) -> float | None:
+        now = time.monotonic()
+        if not any(t.generation and not self._held_back(t.svc) and not self._has_admittable_replica(t.svc, now)
+                   for t in self.queue):
+            return None
+        waits = []
+        for t in self.queue:
+            if not (t.generation and not self._held_back(t.svc) and not self._has_admittable_replica(t.svc, now)):
+                continue
+            replicas = self.active_replicas(t.svc) if t.svc in self.pools else [t.svc]
+            for r in replicas:
+                delta = self.thermal_backoff_until.get(self._replica_gpu(r), 0.0) - now
+                if delta > 0:
+                    waits.append(delta)
+        return max(0.05, min(min(waits, default=THERMAL_HOLD_POLL_S), THERMAL_HOLD_POLL_S))
+
+    def _affinity_takes(self, preferred, least, now: float | None = None) -> bool:
+        """Whether the replica a session or a prompt head prefers takes the turn from the least loaded one. It does
+        while it has a free slot; once it is full the turn goes to a sibling with room, and only when every replica
+        is full does the queue on the warm cache keep the turn. A turn is granted only while some replica has room
+        (`_has_slot`), so it is never bound to a full card while another one idles."""
+        if now is None:
+            now = time.monotonic()
+        pref_blocked = self._replica_thermal_blocked(preferred, now)
+        least_blocked = self._replica_thermal_blocked(least, now)
+        if pref_blocked and not least_blocked:
+            return False
+        if self.in_flight[preferred] < self._effective_slots(preferred):
+            return True
+        return self.in_flight[least] >= self._effective_slots(least)
 
     @staticmethod
     def _reading(replica) -> int:
@@ -864,6 +1072,8 @@ class Router(RouterPool, RouterStatus):
                 if svc in self.pools:
                     continue   # a non-generation turn needs no replica slot
                 break
+            if turn.generation and not self._has_admittable_replica(svc, time.monotonic()):
+                continue
             self.queue.remove(turn)
             self._grant(turn)
         self.cv.notify_all()
@@ -878,7 +1088,8 @@ class Router(RouterPool, RouterStatus):
         """(the model to load next, the loaded models it ends) once its swap may start, else None; the queued requests
         of loaded models that nothing holds back go first. Caller holds the lock."""
         for svc in dict.fromkeys(t.svc for t in self.queue):
-            if not self._held_back(svc):
+            if not self._held_back(svc) and (any(not t.generation for t in self.queue if t.svc is svc)
+                                            or self._has_admittable_replica(svc, time.monotonic())):
                 self._grant_batch(svc)
         head = next((t.svc for t in self.queue if t.svc not in self.active), None)
         if head is None or self._unloading:
@@ -895,7 +1106,7 @@ class Router(RouterPool, RouterStatus):
                     step = self._next_swap()
                     if step is not None:
                         break
-                    self.cv.wait()
+                    self.cv.wait(self._next_thermal_wait_s())
                 head, victims = step
                 self.swap = {"svc": head, "from": ", ".join(v.model for v in victims) or None, "victims": victims,
                              "phase": "unloading" if victims else "loading", "since": time.time()}

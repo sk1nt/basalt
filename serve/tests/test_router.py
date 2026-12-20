@@ -18,6 +18,7 @@ from serve.frontend import ChatTemplate
 from serve import handler
 from serve.handler import serve
 from serve.router import Router
+from serve.router_pool import REPLICA_DETACHED
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -445,6 +446,224 @@ class PoolRouting(Base):
         self.assertIs(landed[0], primary)        # both idle: the tie goes to the one with more slots
         for turn in turns:
             self.router.leave(turn)
+
+    def test_idle_pool_resets_to_gpu0_first(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+
+        def visit(t, session=None):
+            with mock.patch("serve.router.time.monotonic", return_value=t):
+                turn = self.router.join(primary, generation=True, session=session)
+                self.assertTrue(self.router.wait(turn, 5))
+                replica_chosen = turn.replica
+                self.router.leave(turn)
+            return replica_chosen
+
+        self.assertIs(visit(10.0, "s1"), primary)
+        self.assertEqual(self.router.pool_session_cursors[primary], 1)
+        self.assertIs(visit(200.0), primary)  # anonymous request after expiry
+        self.assertIs(visit(200.0, "s2"), primary)
+
+    def test_new_session_prefers_replica_with_fewer_active_sessions(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+
+        def visit(t, session):
+            with mock.patch("serve.router.time.monotonic", return_value=t):
+                turn = self.router.join(primary, generation=True, session=session)
+                self.assertTrue(self.router.wait(turn, 5))
+                replica_chosen = turn.replica
+                self.router.leave(turn)
+            return replica_chosen
+
+        self.assertIs(visit(10.0, "s1"), primary)
+        self.assertIs(visit(100.0, "s2"), replica)
+        self.router.pool_session_cursors[primary] = 1
+        self.assertIs(visit(150.0, "s3"), primary)  # s1 expired, s2 still active
+
+    def test_leave_refreshes_session_activity_timestamp(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        with mock.patch("serve.router.time.monotonic", return_value=0.0):
+            turn = self.router.join(primary, generation=True, session="s1")
+            self.assertTrue(self.router.wait(turn, 5))
+            self.assertIs(turn.replica, primary)
+        with mock.patch("serve.router.time.monotonic", return_value=200.0):
+            self.router.leave(turn)
+        with mock.patch("serve.router.time.monotonic", return_value=210.0):
+            other = self.router.join(primary, generation=True, session="s2")
+            self.assertTrue(self.router.wait(other, 5))
+            self.assertIs(other.replica, replica)  # s1 still active on primary via leave refresh
+            self.router.leave(other)
+
+    def test_pool_spread_anonymous_round_robin_and_idle_reset(self):
+        self.router.pool_spread = True
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch = replica.engine.batch = 2
+
+        def anon(t, prefix):
+            with mock.patch("serve.router.time.monotonic", return_value=t):
+                turn = self.router.join(primary, generation=True, prefix=prefix)
+                self.assertTrue(self.router.wait(turn, 5))
+                chosen = turn.replica
+                self.router.leave(turn)
+            return chosen
+
+        landed = [anon(t, f"{word} unique prompt {t}") for t, word in
+                  ((10.0, "alpha"), (11.0, "beta"), (12.0, "gamma"), (13.0, "delta"))]
+        self.assertEqual(landed, [primary, replica, primary, replica])
+        self.assertIs(anon(14.0, "epsilon unique prompt 14.0"), primary)
+        self.assertEqual(self.router.pool_anon_cursors[primary], 1)
+        self.assertIs(anon(100.0, "zeta unique prompt 100"), primary)  # idle >= POOL_IDLE_RESET_S resets
+
+    def test_thermal_warm_steers_away_and_adds_small_backoff(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        self.router._thermal_update({0: (75.0, ""), 1: (50.0, "")}, now=1000.0)
+        turn = self.router.join(primary, generation=True, prefix="warm unique 1")
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+        self.router._thermal_update({0: (75.0, ""), 1: (75.0, "")}, now=1001.0)
+        turn = self.router.join(primary, generation=True, prefix="warm unique 2")
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, primary)
+        before = time.monotonic()
+        self.router.leave(turn)
+        after = time.monotonic()
+        self.assertGreaterEqual(self.router.thermal_backoff_until[0], before + 1.5)
+        self.assertLessEqual(self.router.thermal_backoff_until[0], after + 5.0)
+        turn = self.router.join(primary, generation=True, prefix="warm unique 3")
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+
+    def test_thermal_hot_pauses_and_resumes_with_hysteresis(self):
+        primary = self.svcs["A"]
+        self.router._thermal_update({0: (79.0, ""), 1: (79.0, "")}, now=1000.0)
+        turn = self.router.join(primary, generation=True, prefix="hot unique 1")
+        self.assertEqual(turn.state, "waiting")
+        self.router._thermal_update({0: (74.0, ""), 1: (74.0, "")}, now=1001.0)
+        self.assertEqual(self.router.thermal_state[0], "hot")
+        self.assertEqual(turn.state, "waiting")
+        self.router._thermal_update({0: (72.0, ""), 1: (72.0, "")}, now=1002.0)
+        self.assertEqual(self.router.thermal_state[0], "ok")
+        self.assertTrue(self.router.wait(turn, 5))
+        self.router.leave(turn)
+
+    def test_thermal_hot_spills_sticky_session_to_cool_replica(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        turn = self.router.join(primary, generation=True, session="s1")
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, primary)
+        self.router.leave(turn)
+        self.router._thermal_update({0: (79.0, ""), 1: (50.0, "")}, now=1000.0)
+        turn = self.router.join(primary, generation=True, session="s1")
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+
+    def test_thermal_critical_auto_detaches_with_healthy_sibling(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        with mock.patch.object(self.router, "pool_detach") as detach:
+            self.router._thermal_update({0: (50.0, ""), 1: (83.0, "")}, now=1000.0)
+            self.assertEqual(self.router.thermal_state[1], "hot")
+            detach.assert_not_called()
+            self.router._thermal_update({0: (50.0, ""), 1: (83.0, "")}, now=1005.0)
+            self.assertEqual(self.router.thermal_state[1], "critical")
+            detach.assert_called_once_with(primary, 1, wait=False)
+            detach.reset_mock()
+            self.router.replica_state[primary] = REPLICA_DETACHED
+            self.router._thermal_update({1: (83.0, "")}, now=2000.0)
+            self.router._thermal_update({1: (83.0, "")}, now=2005.0)
+            self.assertEqual(self.router.thermal_state[1], "critical")
+            detach.assert_not_called()
+
+    def test_pool_status_reports_thermal_fields(self):
+        primary = self.svcs["A"]
+        self.router._thermal_update({0: (75.0, ""), 1: (50.0, "")}, now=1000.0)
+        self.router.thermal_backoff_until[0] = time.monotonic() + 2.0
+        row = self.router.pool_status(primary)["replicas"][0]
+        self.assertEqual(row["temp_c"], 75.0)
+        self.assertEqual(row["thermal_state"], "warm")
+        self.assertGreater(row["backoff_s"], 0)
+        self.assertLessEqual(row["backoff_s"], 2.0)
+
+    def test_uneven_pool_6_2_shifts_75pct_load_to_gpu0(self):
+        self.router.pool_spread = True
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 6, 2
+        # Concurrent anonymous requests fill by slot share.
+        turns = []
+        for i in range(8):
+            turn = self.router.join(primary, generation=True, prefix=f"unique prompt {i} " * 4)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertIs(landed[0], primary)
+        self.assertEqual(landed.count(primary), 6)
+        self.assertEqual(landed.count(replica), 2)
+        for turn in turns:
+            self.router.leave(turn)
+        # Serial new sessions after an idle gap also split 6/2, first on GPU 0.
+        def visit(session):
+            with mock.patch("serve.router.time.monotonic", return_value=1000.0):
+                turn = self.router.join(primary, generation=True, session=session)
+                self.assertTrue(self.router.wait(turn, 5))
+                chosen = turn.replica
+                self.router.leave(turn)
+            return chosen
+
+        landed = [visit(f"s{i}") for i in range(1, 9)]
+        self.assertIs(landed[0], primary)
+        self.assertEqual(landed.count(primary), 6)
+        self.assertEqual(landed.count(replica), 2)
+
+    def test_detached_replica_session_restarts_and_purges_seen(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+
+        def visit(session):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            chosen = turn.replica
+            self.router.leave(turn)
+            return chosen
+
+        self.assertIs(visit("s1"), primary)
+        self.assertIs(visit("s2"), replica)
+        sessions = self.router.pool_sessions[primary]
+        seen = self.router.pool_session_seen[primary]
+        # Detach first, while s2's pin on replica still exists: rejoining exercises the
+        # preferred-not-in-active restart branch, not a fresh (already-purged) session.
+        s2_key = next(k for k, v in sessions.items() if v is replica)
+        self.router.replica_state[replica] = REPLICA_DETACHED
+        self.assertIs(visit("s2"), primary)
+        self.assertIs(sessions[s2_key], primary)  # pin restarted on the remaining replica
+        self.assertIn(s2_key, seen)
+        self.router.replica_state[replica] = "active"
+        # Re-pin a session on replica, then purge and check both dicts.
+        self.assertIs(visit("s3"), replica)
+        replica_key = next(k for k, v in sessions.items() if v is replica)
+        self.router._purge_affinity(primary, replica)
+        self.assertNotIn(replica_key, sessions)
+        self.assertNotIn(replica_key, seen)
+        self.assertEqual(len(sessions), 2)
+        # Eviction at POOL_SESSION_LIMIT drops the evicted key from seen too.
+        sessions.clear()
+        seen.clear()
+        with mock.patch("serve.router.POOL_SESSION_LIMIT", 2):
+            visit("e1")
+            visit("e2")
+            evicted = next(iter(sessions))
+            visit("e3")
+        self.assertNotIn(evicted, sessions)
+        self.assertNotIn(evicted, seen)
+        self.assertEqual(len(sessions), 2)
 
     def test_partial_load_is_released_and_retried(self):
         self.engines["A replica"].fail = "replica failed"

@@ -112,8 +112,10 @@ class RouterPool:
     def _purge_affinity(self, svc, r) -> None:
         """Drop a replica's session and prefix affinity. Caller holds the lock."""
         sessions = self.pool_sessions[svc]
+        seen = self.pool_session_seen[svc]
         for key in [k for k, v in sessions.items() if v is r]:
             del sessions[key]
+            seen.pop(key, None)
         self.pool_prefixes[r].clear()
 
     def _check_pool_busy(self, svc) -> None:
@@ -181,8 +183,12 @@ class RouterPool:
             with self.cv:
                 if svc not in self.pools:
                     raise KeyError(svc)
+                now = time.monotonic()
                 gen, pack, snap = (self.pool_generation.get(svc, 1), self.pool_pack.get(svc),
-                                   [(r, self.replica_state.get(r), dict(self.replica_meta[r]), self.in_flight[r])
+                                   [(r, self.replica_state.get(r), dict(self.replica_meta[r]), self.in_flight[r],
+                                     self.thermal_temp.get(self.replica_meta[r]["gpu"]),
+                                     self.thermal_state.get(self.replica_meta[r]["gpu"], "ok"),
+                                     round(max(0.0, self.thermal_backoff_until.get(self.replica_meta[r]["gpu"], 0.0) - now), 2))
                                     for r in self.pools[svc]])
             return {"model": svc.model,
                     "generation": gen,
@@ -195,8 +201,11 @@ class RouterPool:
                                   "pack": meta["pack"],
                                   "generation": meta["generation"],
                                   "slots": self._replica_slots(r),
-                                  "error": meta["error"]}
-                                 for r, state, meta, in_flight in snap]}
+                                  "error": meta["error"],
+                                  "temp_c": temp_c,
+                                  "thermal_state": thermal_state,
+                                  "backoff_s": backoff_s}
+                                 for r, state, meta, in_flight, temp_c, thermal_state, backoff_s in snap]}
         with self.cv:
             pools = list(self.pools)
         return {"pools": [self.pool_status(s) for s in pools]}
