@@ -39,6 +39,7 @@ struct CommonOptions {
     float top_p = (float) model::flag_default::top_p;
     float temperature = (float) model::flag_default::temperature;
     /// The files the source tensors are read from: the model file, which serves them as a GGUF.
+    std::vector<std::pair<std::string, std::string>> loras;  ///< --lora NAME=PATH, repeatable
     std::vector<std::string> native_shards;
     int pool_workers = model::flag_default::pool_workers;   ///< >0 = the user's worker count; otherwise the start-up pick
     /// The pool's core layout; the start-up pick unless given

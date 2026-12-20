@@ -54,13 +54,13 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     };
     const int active = active_;
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
-    if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
+    if (lora_cached < 0 && live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
         set_active(0);
         spill(live, live_imgs, checks, cvec_cached);
     }
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
-        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
+        if (!sl.cached || sl.active || sl.partial || sl.lora >= 0 || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
         set_active(b);
         spill(sl.ids, sl.imgs, sl.checks, sl.cvec);
     }
@@ -103,6 +103,7 @@ double SessionRuntime::next_park_due() const {
 }
 // Move an idle elastic-KV session's conversation out of VRAM (to RAM, or disk if already stored) and trim its KV to base.
 bool SessionRuntime::park_idle_slot(int b) {
+    if (b >= 0 ? bs[(size_t) b].lora >= 0 : lora_cached >= 0) return false;   // LoRA state is never parked
     ckd_finish();
     const int idx = b >= 0 ? b : 0;
     const int prev_active = active_;

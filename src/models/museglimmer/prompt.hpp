@@ -11,6 +11,7 @@
 
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
+#include "models/museglimmer/lora.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -33,18 +34,20 @@ public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
-    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
-    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones, and optional LoRA scratch).
+    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                          int max_lora_rank = 0, bool has_mlp_lora = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1);
+               int l1 = -1, const GpuLoraAdapter* lora = nullptr);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
-    void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1);
+    void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1,
+                 const GpuLoraAdapter* lora = nullptr);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
     const int32_t* positions(int rows, int64_t pos0, cudaStream_t st);
     /// [vision] The buffers go back to the driver while a request's pictures are encoded (park) and come back after
@@ -66,7 +69,7 @@ public:
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
     /// (an STQ layer's and an 8-bit pack's: xn_rows(), the normed fp32 rows, in place of both).
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                 bool paced);
+                 bool paced, const GpuLoraAdapter* lora = nullptr);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
@@ -77,7 +80,8 @@ private:
     void project_tap(int j, int rows, cudaStream_t st);
     size_t stage_bytes_ = 0;
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                int max_lora_rank = 0, bool has_mlp_lora = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -107,6 +111,16 @@ private:
     cudaStream_t main_st_ = nullptr;
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
+    uint16_t* lora_act_ = nullptr;
+    float* lora_mid_f32_ = nullptr;
+    uint16_t* lora_mid_bf16_ = nullptr;
+    void* lora_blas_ = nullptr;
+    void* lora_blas_ws_ = nullptr;
+    float* lora_gate_ = nullptr;
+    float* lora_up_ = nullptr;
+    uint16_t* lora_h_ = nullptr;
+    int lora_max_rank_ = 0;
+    bool lora_has_mlp_ = false;
     float* zero_ = nullptr;                                     // the products' beta
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)

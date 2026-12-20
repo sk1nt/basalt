@@ -370,6 +370,8 @@ private:
     Flow make_room() override;
     bool release_room() override;
     void set_cvec() override { rt_.session().set_control_vector(want_cvec); }
+    int resolve_lora(const std::string& name) const override { return rt_.session().resolve_lora(name); }
+    void set_lora(int id) override { rt_.session().set_lora(id); }
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;

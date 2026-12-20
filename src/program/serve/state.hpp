@@ -360,6 +360,7 @@ public:
     uint64_t check_bytes{};
     uint64_t check_clock{};
     bool cvec_cached{};
+    int lora_cached = -1;
     std::optional<basalt::core::ConversationCache> conversations;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
@@ -524,6 +525,7 @@ public:
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         bool cvec = true;              ///< the control vector setting `ids` were read with
+        int lora = -1;                 ///< the LoRA adapter `ids` were read with (-1: none)
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -655,6 +657,7 @@ public:
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs;
         bool live_ok = false, cvec = true;
+        int lora = -1;
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};

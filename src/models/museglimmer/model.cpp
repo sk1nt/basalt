@@ -12,6 +12,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/model/lora.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -166,6 +167,51 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     return p;
 }
 
+bool MuseGlimmerModel::load_loras(const std::vector<std::pair<std::string, std::string>>& specs, std::string& err) {
+    const Geometry& g = pack_.geo;
+    const int64_t E = g.n_embd, qd = (int64_t)g.n_head * g.hd, kd = (int64_t)g.n_kv * g.hd, F = g.n_ff;
+    std::array<std::pair<int64_t, int64_t>, (size_t)model::LoraTarget::Count> dims{};
+    dims[(size_t)model::LoraTarget::QProj] = {E, qd};
+    dims[(size_t)model::LoraTarget::AttnGateProj] = {E, qd};
+    dims[(size_t)model::LoraTarget::KProj] = {E, kd};
+    dims[(size_t)model::LoraTarget::VProj] = {E, kd};
+    dims[(size_t)model::LoraTarget::OProj] = {qd, E};
+    dims[(size_t)model::LoraTarget::MlpGateProj] = {E, F};
+    dims[(size_t)model::LoraTarget::MlpUpProj] = {E, F};
+    dims[(size_t)model::LoraTarget::MlpDownProj] = {F, E};
+    loras_.clear();
+    for (auto& [name, path] : specs) {
+        model::LoraAdapter cpu;
+        if (!model::load_peft_lora(name, path, (int)g.n_layers, dims, cpu, err)) return false;
+        GpuLoraAdapter gpu;
+        gpu.name = cpu.name; gpu.max_rank = cpu.max_rank; gpu.has_mlp = cpu.has_mlp;
+        gpu.layers.resize(cpu.layers.size());
+        for (size_t l = 0; l < cpu.layers.size(); ++l) {
+            for (size_t t = 0; t < (size_t)model::LoraTarget::Count; ++t) {
+                auto& src = cpu.layers[l].mats[t]; auto& dst = gpu.layers[l].mats[t];
+                dst.rank = src.rank; dst.in_dim = src.in_dim; dst.out_dim = src.out_dim; dst.scale = src.scale;
+                if (src.rank <= 0) continue;
+                if (!src.a_bf16.empty()) {
+                    dst.a = (const uint16_t*)device_buf((uint64_t)src.a_bf16.size() * 2);
+                    if (!dst.a || core::device_copy((void*)dst.a, src.a_bf16.data(), src.a_bf16.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) { err = "lora: out of memory uploading " + name; return false; }
+                    weight_bytes_ += (uint64_t)src.a_bf16.size() * 2;
+                }
+                if (!src.b_bf16.empty()) {
+                    dst.b = (const uint16_t*)device_buf((uint64_t)src.b_bf16.size() * 2);
+                    if (!dst.b || core::device_copy((void*)dst.b, src.b_bf16.data(), src.b_bf16.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) { err = "lora: out of memory uploading " + name; return false; }
+                    weight_bytes_ += (uint64_t)src.b_bf16.size() * 2;
+                }
+            }
+            auto& L = gpu.layers[l];
+            L.has_attn = L.mats[(size_t)model::LoraTarget::QProj].rank > 0 || L.mats[(size_t)model::LoraTarget::AttnGateProj].rank > 0 ||
+                         L.mats[(size_t)model::LoraTarget::KProj].rank > 0 || L.mats[(size_t)model::LoraTarget::VProj].rank > 0;
+            L.has_mlp_gu = L.mats[(size_t)model::LoraTarget::MlpGateProj].rank > 0 || L.mats[(size_t)model::LoraTarget::MlpUpProj].rank > 0;
+            L.has_mlp_down = L.mats[(size_t)model::LoraTarget::MlpDownProj].rank > 0;
+        }
+        loras_.push_back(std::move(gpu));
+    }
+    return true;
+}
 // A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
@@ -418,6 +464,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             stq_dense_prepare_device();
         }
     }
+    load_dev_ = device_;
+    if (!req.loras.empty() && cut_.split()) return fail("--lora is not supported with --gpu-mode split");
+    if (!req.loras.empty() && !load_loras(req.loras, err)) return fail(err);
     load_dev_ = device_;
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their

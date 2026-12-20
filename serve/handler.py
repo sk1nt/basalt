@@ -865,7 +865,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     "/api/extra/generate/stream", "/api/extra/tokencount")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
-                if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
+                if (self.svc is None and not router.multi and isinstance(requested, str) and requested.strip()
+                        and not (":" in requested and requested.partition(":")[0] in [s.model for s in router.services])):
                     # One model loaded: the name cannot route anywhere else, so an unknown one is still served by it,
                     # as Strata and llama.cpp's single-model servers do (#456). The reply names the served model, never
                     # the requested one (below). A missing or blank name stays a 404: a conversation must name its model.
@@ -873,6 +874,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                from serve.api.lora import REQUEST_KEY as _LORA_KEY, split_adapter
+                req.pop(_LORA_KEY, None)
+                _adapter = split_adapter(requested, [self.svc.model], getattr(self.svc, "lora_names", []))
+                if _adapter:
+                    req[_LORA_KEY] = _adapter
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path

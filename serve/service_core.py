@@ -304,6 +304,7 @@ class ServiceCore:
     def served_names(self) -> list[str]:
         """The model names a request may use: the one /v1/models lists, and the model file's own name."""
         names = [self.model]
+        names += [f"{self.model}:{name}" for name in getattr(self, "lora_names", [])]
         path = getattr(self.engine, "model_path", None)
         if isinstance(path, str) and path:
             names.append(path.replace("\\", "/").rsplit("/", 1)[-1])
@@ -312,9 +313,10 @@ class ServiceCore:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "basalt",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
-                 dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
-                 more_samplers: bool = False, gbnf_grammar: bool = False):
+                 dialect: Dialect | None = None,                  video_max_tokens: int = VIDEO_MAX_TOKENS,
+                 more_samplers: bool = False, gbnf_grammar: bool = False, lora_names=None):
         self.engine, self.model, self.vision = engine, model_name, vision
+        self.lora_names = list(lora_names or [])
         # A single engine starting in the background can prepare these early.
         # Lazy and multi-model starts leave them for the first request.
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None

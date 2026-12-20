@@ -78,6 +78,12 @@ struct Shared {
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
+    cublasHandle_t lora_blas = nullptr;
+    void* lora_blas_ws = nullptr;
+    float* lora_mid_f32 = nullptr;
+    uint16_t* lora_mid_bf16 = nullptr;
+    float* lora_gate_f32 = nullptr;
+    float* lora_up_f32 = nullptr;
     std::vector<void*> bufs;
     // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
@@ -87,6 +93,8 @@ struct Shared {
 class Session final : public model::BatchSession {
 public:
     explicit Session(MuseGlimmerModel& m) : m_(m), g_(m.geo()) {}
+    int resolve_lora(const std::string& name) const override { return m_.resolve_lora(name); }
+    void set_lora(int id) override { lora_id_ = id; }
     // session.cpp
     ~Session() override;
     bool init(std::string& err);
@@ -259,6 +267,7 @@ private:
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v);
 
+    int lora_id_ = -1;
     MuseGlimmerModel& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;

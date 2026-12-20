@@ -7,6 +7,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/lora.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
@@ -36,6 +37,28 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     switch (row.id) {
     case Flag::help: usage(); return 0;
     case Flag::model: o.model = text; break;
+    case Flag::lora: {
+        const std::string raw = args.next(row.name);   // Custom: read_flag leaves text empty
+        for (size_t pos = 0;;) {
+            const size_t comma = raw.find(',', pos);
+            const std::string spec = raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            std::string name, path, err;
+            if (spec.empty()) err = "empty lora spec";
+            if (spec.empty() || !model::parse_lora_spec(spec, name, path, err)) {
+                basalt::log::error("basalt", "--lora: %s", err.c_str());
+                return 2;
+            }
+            for (const auto& p : o.loras)
+                if (p.first == name) {
+                    basalt::log::error("basalt", "--lora: duplicate adapter '%s'", name.c_str());
+                    return 2;
+                }
+            o.loras.emplace_back(std::move(name), std::move(path));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        break;
+    }
     case Flag::tokens: {
         if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
         std::string e;

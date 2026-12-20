@@ -15,6 +15,7 @@
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
+#include "models/museglimmer/lora.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -114,6 +115,15 @@ public:
     cudaStream_t clear_stream(int card = 0) const { return clear_streams_[(size_t) card]; }
     /// What a running session takes from the pool at least (set by each session made).
     void set_least(uint64_t bytes) { least_ = bytes; }
+    bool has_loras() const { return !loras_.empty(); }
+    int lora_count() const { return (int)loras_.size(); }
+    const GpuLoraAdapter& lora(int id) const { return loras_[(size_t)id]; }
+    int resolve_lora(const std::string& name) const {
+        for (size_t i = 0; i < loras_.size(); ++i) if (loras_[i].name == name) return (int)i;
+        return name.empty() ? -1 : -2;
+    }
+    int max_lora_rank() const { int m = 0; for (auto& a : loras_) m = std::max(m, a.max_rank); return m; }
+    bool has_mlp_lora() const { for (auto& a : loras_) if (a.has_mlp) return true; return false; }
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
     uint64_t card_spare() const { return card_spare_; }
@@ -128,6 +138,7 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    bool load_loras(const std::vector<std::pair<std::string, std::string>>& specs, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
@@ -168,6 +179,7 @@ private:
     std::vector<uint64_t> floor_extras_;     ///< per card: what the KV floor adds beside one conversation
     core::KvFloorShape floor_shape_;
     std::vector<core::KvFloorShape> floor_shapes_;   ///< per card: its cells' share of a conversation
+    std::vector<GpuLoraAdapter> loras_;
     mutable vision::ImageEncoder vis_;       ///< [vision]
     uint64_t card_spare_ = 0;
 };

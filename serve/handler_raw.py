@@ -6,6 +6,7 @@ import time
 import uuid
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
+from serve.api.lora import REQUEST_KEY as LORA_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, media_of
@@ -86,6 +87,8 @@ class RawRoutes:
         lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
         if _num(lo) and _num(hi) and float(lo) > float(hi):
             raise ValueError("dynatemp_min must not exceed dynatemp_max")
+        if req.get(LORA_KEY):
+            s[LORA_KEY] = req[LORA_KEY]
         checked_sampling(s)
         self.svc.require_more_samplers(s)
         # koboldcpp's field is singular, the horde's plural; both name the same thing

@@ -374,6 +374,20 @@ def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
 
 
+def lora_words(lora_specs, known, margs: list[str]) -> list[str]:
+    """The engine words for parsed --lora NAME=PATH specs; none when the model's own args already carry one."""
+    if not lora_specs:
+        return []
+    if known is not None and "--lora" not in known:
+        raise ModelError("--lora is not supported by this engine binary")
+    if any(w == "--lora" or w.startswith("--lora=") for w in margs):
+        return []
+    words = []
+    for name, path in lora_specs:
+        words += ["--lora", f"{name}={path}"]
+    return words
+
+
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
@@ -399,6 +413,12 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         tok = tokenizer_of(files)
     has_grammar = False
     more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
+    from serve.api.lora import parse_lora_specs
+    try:
+        lora_specs = parse_lora_specs(getattr(a, "lora", None) or cfg.get("lora"))
+    except ValueError as e:
+        raise ModelError(str(e)) from None
+    lora_names = [name for name, _ in lora_specs]
     if not a.mock_engine:
         vision = None
         env = child_env(cfg)
@@ -446,8 +466,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
         margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
+        lora_engine_words = lora_words(lora_specs, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words + lora_engine_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
@@ -473,7 +494,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
-                  more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
+                  more_samplers=more_samplers, gbnf_grammar=gbnf_grammar, lora_names=lora_names)
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0

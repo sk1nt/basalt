@@ -274,6 +274,8 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
+lora.flag = {value = "NAME=PATH", type = "custom", form = "list", by_hand = false}
+lora.help = "a LoRA adapter NAME=PATH, repeatable; --serve: requests switch it (lora=NAME)"
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"], by_hand = false}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
@@ -472,6 +474,8 @@ list-flags.flag = {command = true}
 list-flags.doc = {binary = "engine", default = "", text = "Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config."}
 
 [server]
+lora.flag = {value = "NAME=PATH", action = "append", scope = "model-entry", forward = true, by_hand = false}
+lora.help = "a LoRA adapter NAME=PATH, repeatable; --serve: requests switch it (lora=NAME)"
 mock-engine.flag = {action = "switch", by_hand = true}
 mock-engine.help = "run a scripted engine instead of the model, for clients and tests (no --model needed)"
 mock-engine.doc = {type = "switch", default = "off", text = "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."}

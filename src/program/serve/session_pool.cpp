@@ -145,6 +145,7 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
 /// Written from the session outside a window, the batch slots decode beside the write (write_beside); `failed`, when
 /// given, is set when one of those windows failed (the conversation has left VRAM then, too).
 bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
+    if (yield && (b >= 0 ? bs[(size_t) b].lora : lora_cached) >= 0) return false;
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     const auto t0 = Clock::now();
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;
@@ -159,7 +160,9 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                        imgs.size() * sizeof(ImgKey);
     const auto floor = basalt::core::ConversationFloor::combine(
         untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
-    const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
+    const int lora = b >= 0 ? bs[(size_t) b].lora : lora_cached;
+    bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
+    if (lora >= 0) keep = false;
     if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
     // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool

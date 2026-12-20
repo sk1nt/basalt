@@ -285,9 +285,19 @@ class Router(RouterPool, RouterStatus):
         """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
         not registered yet (or refused) come from the config alone."""
         if self.registry is not None:
-            return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
+            rows = [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
                     for slot in list(self.registry.slots)]
-        return [self._row(svc) for svc in self.services]
+            return self._expand_lora(rows, [slot.svc if slot.state == READY else None for slot in list(self.registry.slots)])
+        return self._expand_lora([self._row(svc) for svc in self.services], list(self.services))
+
+    def _expand_lora(self, rows, svcs):
+        """One extra row per `base:adapter`, copied from the base row."""
+        out = []
+        for row, svc in zip(rows, svcs):
+            out.append(row)
+            for ad in getattr(svc, "lora_names", []) if svc is not None else []:
+                out.append({**row, "id": f"{row['id']}:{ad}", "root": row["id"], "lora": ad})
+        return out
 
     def _row(self, svc) -> dict:
         if svc in self.pools:

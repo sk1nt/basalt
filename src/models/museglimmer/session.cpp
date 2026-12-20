@@ -2,11 +2,13 @@
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include <cublas_v2.h>
 
 namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
     if (draft_done) cudaEventDestroy(draft_done);
+    if (lora_blas) cublasDestroy(lora_blas);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -117,6 +119,22 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         return p;
     };
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8);
+    if (ok && m.has_loras()) {
+        const int mr = std::max(1, m.max_lora_rank());
+        lora_mid_f32 = (float*)a((size_t)R * mr * 4);
+        lora_mid_bf16 = (uint16_t*)a((size_t)R * mr * 2);
+        lora_blas_ws = a(4u << 20);
+        if (m.has_mlp_lora()) {
+            lora_gate_f32 = (float*)a((size_t)R * (size_t)m.geo().n_ff * 4);
+            lora_up_f32 = (float*)a((size_t)R * (size_t)m.geo().n_ff * 4);
+        }
+        if (lora_mid_f32 && lora_mid_bf16 && lora_blas_ws && (!m.has_mlp_lora() || (lora_gate_f32 && lora_up_f32))) {
+            if (cublasCreate(&lora_blas) == CUBLAS_STATUS_SUCCESS) {
+                cublasSetMathMode(lora_blas, CUBLAS_DEFAULT_MATH);
+                cublasSetPointerMode(lora_blas, CUBLAS_POINTER_MODE_HOST);
+            } else ok = false;
+        } else ok = false;
+    }
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

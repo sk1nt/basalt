@@ -38,7 +38,7 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, int max_lora_rank, bool has_mlp_lora) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
@@ -99,12 +99,23 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         zero_ = c.take<float>(1);
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
+    if (max_lora_rank > 0) {
+        lora_act_ = c.take<uint16_t>(C * (size_t)std::max<int64_t>(E, qd));
+        lora_mid_f32_ = c.take<float>(C * (size_t)max_lora_rank);
+        lora_mid_bf16_ = c.take<uint16_t>(C * (size_t)max_lora_rank);
+        lora_blas_ws_ = c.take<uint8_t>(4u << 20);
+        if (has_mlp_lora) {
+            lora_gate_ = c.take<float>(C * F);
+            lora_up_ = c.take<float>(C * F);
+            lora_h_ = c.take<uint16_t>(C * F);
+        }
+    }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, int max_lora_rank, bool has_mlp_lora) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, max_lora_rank, has_mlp_lora);
     return c.at;
 }
 
@@ -118,6 +129,7 @@ PromptPath::~PromptPath() {
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
+    if (lora_blas_) cublasDestroy((cublasHandle_t) lora_blas_);
     if (base_) cudaFree(base_);
 }
 
@@ -164,6 +176,17 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
         cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     }
+    if (m.has_loras()) {
+        lora_max_rank_ = m.max_lora_rank();
+        lora_has_mlp_ = m.has_mlp_lora();
+        cublasHandle_t lh = nullptr;
+        if (cublasCreate(&lh) != CUBLAS_STATUS_SUCCESS || cublasSetMathMode(lh, CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetPointerMode(lh, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS) {
+            err = "cannot open cuBLAS for LoRA";
+            return false;
+        }
+        lora_blas_ = lh;
+    }
     return unpark(err);
 }
 
@@ -180,7 +203,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
     const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, lora_max_rank_, lora_has_mlp_);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -188,7 +211,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, lora_max_rank_, lora_has_mlp_);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -201,16 +224,17 @@ const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     return io_ + kChunk;
 }
 
-void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1) {
+void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1,
+                         const GpuLoraAdapter* lora) {
     const int E = m_->geo().n_embd;
     const int32_t* pos = positions(n, pos0, st);
     cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
     cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
-    forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false);
+    forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, lora);
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1) {
+                       int l1, const GpuLoraAdapter* lora) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -223,7 +247,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaEventRecord(staged_, st);
     embed_tokens(m, io_, rows, x_, st);
     const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, lora);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -246,7 +270,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
-                         cudaStream_t st, bool paced) {
+                         cudaStream_t st, bool paced, const GpuLoraAdapter* lora) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const bool mx8 = m.pack().mx8;
@@ -282,6 +306,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
+        const GpuLoraLayer* ll = lora && l < (int)lora->layers.size() ? &lora->layers[(size_t)l] : nullptr;
+        auto apply = [&](const GpuLoraMat& mat, const uint16_t* act, float* y, int64_t ld_y) {
+            if (!ll || mat.rank <= 0 || !lora_blas_) return;
+            apply_lora_mat((cublasHandle_t)lora_blas_, mat, act, rows, y, ld_y, lora_mid_f32_, lora_mid_bf16_, lora_blas_ws_, 4u << 20, st);
+        };
         if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product p = one(w.qgkv, mxa_);
@@ -289,6 +318,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::run(p, st);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        if (ll && ll->has_attn) {
+            wg::norm_pack(x_, w.attn_norm, g.rms_eps, E, rows, lora_act_, nullptr, st);
+            apply(ll->mats[(size_t)model::LoraTarget::QProj], lora_act_, qg_, QG);
+            apply(ll->mats[(size_t)model::LoraTarget::AttnGateProj], lora_act_, qg_ + qd, QG);
+            apply(ll->mats[(size_t)model::LoraTarget::KProj], lora_act_, qg_ + 2 * qd, QG);
+            apply(ll->mats[(size_t)model::LoraTarget::VProj], lora_act_, qg_ + 2 * qd + kd, QG);
+        }
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
@@ -314,6 +350,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else {
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+            if (ll && ll->mats[(size_t)model::LoraTarget::OProj].rank > 0) {
+                wg::pack(att_, qd, qd, rows, lora_act_, st);
+                apply(ll->mats[(size_t)model::LoraTarget::OProj], lora_act_, tmp_, E);
+            }
         }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
@@ -330,9 +370,23 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
         } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
-            fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+            if (ll && (ll->has_mlp_gu || ll->has_mlp_down)) {
+                fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+                fp4d::product(w.gate.w, w.gate.scale, F, E, a4_, gs_, rows, lora_gate_, F, false, st);
+                fp4d::product(w.up.w, w.up.scale, F, E, a4_, gs_, rows, lora_up_, F, false, st);
+                if (ll->has_mlp_gu) {
+                    wg::norm_pack(x_, w.ffn_norm, g.rms_eps, E, rows, lora_act_, nullptr, st);
+                    apply(ll->mats[(size_t)model::LoraTarget::MlpGateProj], lora_act_, lora_gate_, F);
+                    apply(ll->mats[(size_t)model::LoraTarget::MlpUpProj], lora_act_, lora_up_, F);
+                }
+                lora_swiglu_f32_bf16(lora_gate_, lora_up_, lora_gate_, lora_h_, (int64_t)rows * F, st);
+                fp4d::quantize_static(lora_gate_, rows, F, F, w.in_down, a4d_, gsd_, st);
+            } else {
+                fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+                fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+            }
             fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+            if (ll && ll->has_mlp_down) apply(ll->mats[(size_t)model::LoraTarget::MlpDownProj], lora_h_, mlp_, E);
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }

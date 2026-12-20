@@ -54,6 +54,7 @@ protected:
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
+    std::string req_lora_name{};
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
@@ -80,6 +81,7 @@ protected:
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
     bool want_cvec{};
+    int want_lora = -1;
     int slot_b{};
     bool in_slot{};
     bool slot_swapped{};
@@ -232,6 +234,8 @@ protected:
     virtual bool cvec_wanted() const { return req_cvec != 0; }
     /// Switch the loaded vector to `want_cvec` before the prompt is read.
     virtual void set_cvec() {}
+    virtual int resolve_lora(const std::string& name) const { (void) name; return name.empty() ? -1 : -2; }
+    virtual void set_lora(int id) { (void) id; }
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
     virtual void drop_stale_reuse() {}

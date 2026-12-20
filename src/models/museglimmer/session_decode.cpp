@@ -44,6 +44,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // out: the kept path is shorter, never wrong. A split's windows run on several cards, which hold no tree: they verify
 // the path.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
+    if (lora_id_ >= 0) return false;
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
@@ -141,6 +142,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
+    for (int i = 0; i < v.n; ++i) key.push_back((uint64_t)(static_cast<const Session*>(v.ss[i])->lora_id_ + 1));
     if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
         for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];

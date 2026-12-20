@@ -41,6 +41,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+    if (lora_id_ >= 0) { body(rows, head, keys, logits_, tree); return check(err); }
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
@@ -160,11 +161,40 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    struct LoraSeg { int r0, r1; const GpuLoraAdapter* ad; };
+    LoraSeg segs[kBatchRows]{}; int n_segs = 0;
+    if (!view_) {
+        if (lora_id_ >= 0) segs[n_segs++] = {0, rows, &m_.lora(lora_id_)};
+    } else {
+        for (int i = 0; i < view_->n && n_segs < kBatchRows; ++i) {
+            int id = static_cast<const Session*>(view_->ss[i])->lora_id_;
+            if (id >= 0) segs[n_segs++] = {view_->w.segs[(size_t)i].row0, view_->w.segs[(size_t)i].row0 + view_->w.segs[(size_t)i].rows, &m_.lora(id)};
+        }
+    }
+    auto apply_seg = [&](const LoraSeg& s, const GpuLoraMat& mat, const uint16_t* act, float* y, int64_t ld_y) {
+        if (mat.rank <= 0 || !x.lora_blas) return;
+        int cnt = s.r1 - s.r0;
+        // apply_lora_mat writes mid buffers sized for a full window; segments share them sequentially on same stream.
+        apply_lora_mat(x.lora_blas, mat, act + (size_t)s.r0 * (int64_t)mat.in_dim, cnt, y + (size_t)s.r0 * ld_y, ld_y,
+                       x.lora_mid_f32, x.lora_mid_bf16, x.lora_blas_ws, 4u << 20, st);
+    };
+    (void)apply_seg;
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        if (n_segs > 0) {
+            for (int si = 0; si < n_segs; ++si) { const auto& seg = segs[si];
+                auto& L = seg.ad->layers[(size_t)l];
+                const uint16_t* act = (const uint16_t*)x.act;
+                float* y = x.qg;
+                apply_seg(seg, L.mats[(size_t)model::LoraTarget::QProj], act, y, QG);
+                apply_seg(seg, L.mats[(size_t)model::LoraTarget::AttnGateProj], act, y + qd, QG);
+                apply_seg(seg, L.mats[(size_t)model::LoraTarget::KProj], act, y + 2 * qd, QG);
+                apply_seg(seg, L.mats[(size_t)model::LoraTarget::VProj], act, y + 2 * qd + kd, QG);
+            }
+        }
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -193,9 +223,17 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         attn_rows(a, qd, rows, st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
+        if (n_segs > 0) {
+            for (int si = 0; si < n_segs; ++si) { const auto& seg = segs[si];
+                auto& L = seg.ad->layers[(size_t)l];
+                apply_seg(seg, L.mats[(size_t)model::LoraTarget::OProj], (const uint16_t*)x.act, x.tmp, E);
+            }
+        }
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
+        bool any_gu = false;
+        if (n_segs > 0) for (int si = 0; si < n_segs; ++si) if (segs[si].r1 > segs[si].r0 && segs[si].ad->layers[(size_t)l].has_mlp_gu) any_gu = true;
         if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
@@ -205,6 +243,18 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
                              nullptr, rows, x.stq, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        } else if (any_gu) {
+            wg::Call c; c.fmt = wg::Format::Nvfp4; c.K = E; c.n = 1;
+            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, x.lora_gate_f32, g_.n_ff}; wg::gemm(c, x.act, rows, x.ws, st);
+            c.m[0] = {w.up.w, w.up.rows, w.up.scale, x.lora_up_f32, g_.n_ff}; wg::gemm(c, x.act, rows, x.ws, st);
+            for (int si = 0; si < n_segs; ++si) { const auto& seg = segs[si];
+                auto& L = seg.ad->layers[(size_t)l];
+                apply_seg(seg, L.mats[(size_t)model::LoraTarget::MlpGateProj], (const uint16_t*)x.act, x.lora_gate_f32, g_.n_ff);
+                apply_seg(seg, L.mats[(size_t)model::LoraTarget::MlpUpProj], (const uint16_t*)x.act, x.lora_up_f32, g_.n_ff);
+            }
+            lora_swiglu_f32_bf16(x.lora_gate_f32, x.lora_up_f32, nullptr, (uint16_t*)x.act_h, (int64_t)rows * g_.n_ff, st);
+            if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
+            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
@@ -217,6 +267,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             wg::gemm(c, x.act, rows, x.ws, st);
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        }
+        if (n_segs > 0) {
+            for (int si = 0; si < n_segs; ++si) { const auto& seg = segs[si];
+                auto& L = seg.ad->layers[(size_t)l];
+                if (L.has_mlp_down) apply_seg(seg, L.mats[(size_t)model::LoraTarget::MlpDownProj], (const uint16_t*)x.act_h, x.mlp, E);
+            }
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
