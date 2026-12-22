@@ -466,6 +466,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     load_dev_ = device_;
     if (!req.loras.empty() && cut_.split()) return fail("--lora is not supported with --gpu-mode split");
+    if (!req.loras.empty() && pack_.has_stq) return fail("--lora is not supported with STQ packs");
     if (!req.loras.empty() && !load_loras(req.loras, err)) return fail(err);
     load_dev_ = device_;
 

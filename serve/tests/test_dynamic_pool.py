@@ -19,7 +19,7 @@ from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.models.qwen import Qwen
-from serve.router import Router
+from serve.router import Router, THERMAL_HOT, Turn
 from serve.router_pool import REPLICA_ACTIVE, REPLICA_DETACHED, REPLICA_DRAINING, REPLICA_FAILED, REPLICA_LOADING, REPLICA_STAGED
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -1548,6 +1548,33 @@ class LifecycleRegression(PoolBase):
                 self.assertEqual(cfg["args"][cfg["args"].index("--max-running") + 1], "8")
                 self.assertEqual(checked[-1].max_running, 8)  # the replica's check_model call carried it too
                 self.assertEqual(m0.max_running, before)     # and the original settings were not mutated
+
+
+
+class SlotAdmissionRegression(PoolBase):
+    """`_has_slot` counts only replicas that can actually take a generation turn: a detached sibling and a
+    THERMAL_HOT sibling are not slots, so a full active GPU queues the turn instead of overflowing it."""
+
+    def test_detached_sibling_full_primary_queues_generation_turn(self):
+        self.load_all()
+        self.e0.batch = self.e1.batch = 2               # two requests may generate at once on one replica
+        out = self.router.pool_detach(self.primary, 1)
+        self.assertEqual(out["status"], "detached")
+        self.assertEqual(self.states()[1], REPLICA_DETACHED)
+        self.assertEqual(self.router.cards(self.primary), frozenset({0}))
+        with self.router.cv:
+            self.router.in_flight[self.primary] = 2     # GPU 0 at its slot limit
+            turn = Turn(self.primary, generation=True)
+            self.assertFalse(self.router._has_slot(turn))
+
+    def test_thermal_hot_sibling_full_ok_replica_queues_generation_turn(self):
+        self.load_all()
+        self.e1.batch = 2                               # GPU 1's slot limit
+        with self.router.cv:
+            self.router.thermal_state[0] = THERMAL_HOT  # GPU 0 is hot: not a slot even at in_flight 0
+            self.router.in_flight[self.replica] = self.router._effective_slots(self.replica)
+            turn = Turn(self.primary, generation=True)
+            self.assertFalse(self.router._has_slot(turn))
 
 
 if __name__ == "__main__":

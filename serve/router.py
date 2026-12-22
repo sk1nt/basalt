@@ -841,14 +841,7 @@ class Router(RouterPool, RouterStatus):
                                                    self.in_flight[r] / self._effective_slots(r),
                                                    recent_by_replica[r] / self._effective_slots(r),
                                                    -self._effective_slots(r)))
-            preferred = None
-            if turn.session:
-                sessions = self.pool_sessions[turn.svc]
-                preferred = sessions.get(turn.session)
-                if preferred is not None and preferred not in candidates:
-                    sessions.pop(turn.session, None)     # its replica left the pool: the session starts over
-                    preferred = None
-            elif turn.prefix:
+            if turn.prefix and not turn.session:
                 def affinity(replica):
                     busy, eff = self.in_flight[replica], self._effective_slots(replica)
                     rank = self._replica_thermal_rank(replica, now)
@@ -1074,8 +1067,12 @@ class Router(RouterPool, RouterStatus):
         # here too until the whole turn ends, so they cannot take that slot between passes.
         wait_here = (turn.svc in self.pools or self.max_queue or self.queue_timeout
                      or turn.forced or self.forced_in_flight[turn.svc])
-        return not (turn.generation and turn.holds and wait_here) or any(
-            self.in_flight[r] < self._replica_slots(r) for r in self.replicas_for(turn.svc))
+        if not (turn.generation and turn.holds and wait_here):
+            return True
+        now = time.monotonic()
+        replicas = self.active_replicas(turn.svc) if turn.svc in self.pools else self.replicas_for(turn.svc)
+        return any(not self._replica_thermal_blocked(r, now) and self.in_flight[r] < self._effective_slots(r)
+                   for r in replicas)
 
     def _grant_batch(self, svc) -> None:
         """The queued requests for `svc` go now, in order, while each finds a slot. Caller holds the lock."""
