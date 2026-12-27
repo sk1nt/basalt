@@ -134,6 +134,11 @@ class RouterPool:
         if self.swap is not None and svc in (self.swap["svc"], *self.swap.get("victims", ())):
             raise ModelBusy("the model is swapping")
 
+    def _pool_busy_ops(self, svc) -> bool:
+        """Whether a pool replica is mid-lifecycle (draining or loading). Caller holds the lock."""
+        return svc in self.pools and any(self.replica_state.get(r) in (REPLICA_DRAINING, REPLICA_LOADING)
+                                         for r in self.pools[svc])
+
     def _drain_replica(self, r, gpu: int, timeout_s: float) -> None:
         """Wait for the replica's in-flight requests to end; raise TimeoutError at the deadline with requests left.
         No state mutation: the caller reverts or fails the replica."""
@@ -328,6 +333,7 @@ class RouterPool:
                 cand = self.pool_builder(svc, gpu, resolved, cand_gen, ram_share)
                 try:
                     cand.load()
+                    cand.share_model_state(svc)      # inside the cleanup: a failed share ends the candidate too
                 except Exception as e:  # noqa: BLE001 - the candidate ends; the slot stays failed with the reason
                     try:
                         cand.unload()
@@ -337,7 +343,14 @@ class RouterPool:
                         self.replica_state[r] = REPLICA_FAILED
                         self.replica_meta[r]["error"] = str(e)
                     raise
-                cand.share_model_state(svc)
+                with self.cv:
+                    stopping = self.stopping
+                if stopping:                          # shutdown began mid-build: the candidate ends and the slot
+                    try:                             # stays failed; no fresh engine outlives the shutdown
+                        cand.unload()
+                    except Exception:  # noqa: BLE001 - a candidate that will not end is only a log line
+                        pass
+                    raise ModelBusy("the router is stopping")
                 meta = {"gpu": gpu, "pack": resolved, "generation": cand_gen, "ram_share": ram_share,
                         "error": None, "sleep_detached": False, "op": 0}
                 target = REPLICA_ACTIVE if (cur is not None and resolved == cur and not stage) else REPLICA_STAGED
@@ -388,6 +401,11 @@ class RouterPool:
         rolled, failed = [], {}
         for old_r in old_replicas:
             old_gpu = self.replica_meta[old_r]["gpu"]
+            with self.cv:
+                if self.stopping:                     # shutdown began mid-roll: the old engine ends as it stands and
+                    self.replica_state[old_r] = REPLICA_DETACHED   # no fresh engine is built for the card
+                    self.cv.notify_all()
+                    continue
             try:
                 self._drain_replica(old_r, old_gpu, timeout_s)
             except TimeoutError as e:
@@ -415,6 +433,7 @@ class RouterPool:
                 try:
                     repl = self.pool_builder(svc, old_gpu, cand_pack, cand_gen, cand_ram)
                     repl.load()
+                    repl.share_model_state(svc)      # inside the cleanup: a failed share ends the replacement too
                 except Exception as e:  # noqa: BLE001 - one card that will not roll stays failed; the rest serve
                     if repl is not None:
                         try:
@@ -426,7 +445,6 @@ class RouterPool:
                         self.replica_meta[old_r]["error"] = str(e)
                     failed[old_gpu] = str(e)
                     continue
-                repl.share_model_state(svc)
                 with self.cv:
                     self._replace_pool_replica(svc, old_r, repl, state=REPLICA_ACTIVE,
                                                meta={"gpu": old_gpu, "pack": cand_pack, "generation": cand_gen,

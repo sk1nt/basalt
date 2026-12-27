@@ -469,6 +469,8 @@ class Router(RouterPool, RouterQueue, RouterStatus):
         with self.cv:
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
+            if any(self._pool_busy_ops(s) for s in self.pools):
+                return Outcome("busy", "a pool replica is loading or draining")
             generation = self._pause_generation
             if (self.multi or self.pools) and not self.slept and not self.active:
                 if wake and self.paused:    # a pause unloaded everything, the next request can load its model
@@ -617,7 +619,7 @@ class Router(RouterPool, RouterQueue, RouterStatus):
         replicas = (svc,) if idle_for is not None else self.claimed_replicas(primary)
         with self.cv:
             if self.swap or self._unloading or (primary in self.active and self.busy[primary]) or any(
-                    t.svc is primary for t in self.queue):
+                    t.svc is primary for t in self.queue) or self._pool_busy_ops(primary):
                 return "busy"
             if idle_for is not None and primary not in self.active:
                 return "not loaded"

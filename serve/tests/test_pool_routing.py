@@ -691,6 +691,93 @@ class PoolRouting(Base):
         self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
         self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
 
+    def test_adapter_metrics_after_primary_detach_come_from_the_surviving_replica(self):
+        primary = self.svcs["A"]
+        first, second = self.router.pools[primary]
+        first.engine.info = {"ctx_marker": 0}
+        second.engine.up = True
+        second.engine.batch = 2
+        second.engine.queue_depth = lambda: 0
+        second.engine.slot_view = lambda: None
+        second.engine.info = {"ctx_marker": 1}
+        adapter = AdaptedService(primary, "Style", "tone", {})
+        self.router.adapted.append(adapter)
+        self.assertEqual(self.router.pool_detach(primary, 0)["status"], "detached")
+        status, metrics, _ = self.get("/metrics?model=Style")
+        self.assertEqual(status, 200)
+        self.assertEqual(metrics["engine"]["model"], "Style")
+        self.assertEqual(metrics["engine"]["ctx_marker"], 1)      # the GPU 1 replica's engine, not the detached one
+        self.assertEqual([row["gpu"] for row in metrics["replicas"]], [1])
+
+    def test_dialect_rebind_updates_format_kwargs(self):
+        import io
+        import threading
+        from serve.handler_chat import ChatRoutes
+
+        class _D:
+            def __init__(self, key):
+                self.key = key
+            openai_to_messages = staticmethod(lambda req: ([], [], {}))
+            def format_kwargs(self, fmt):
+                return {self.key: True}
+
+        class _FakeSvc:
+            def __init__(self):
+                self.engine = Mock(info={})
+                self.dialect = _D("old_fmt")
+                self.monitor = Mock()
+                self.monitor.capture = lambda g, kind: g
+                self.prepare_kw = None
+            chat_tools = Service.chat_tools
+            def require_grammar(self, fmt):
+                pass
+            def require_more_samplers(self, req):
+                pass
+            def grammar_for(self, *a, **kw):
+                return None
+            def reasoning_budget(self, req):
+                return 0
+            def load(self):
+                pass
+            def prepare(self, *a, **kw):
+                self.prepare_kw = a[2]
+                return [1], False, 16
+
+        class _H(ChatRoutes):
+            def __init__(self, svc):
+                self.svc, self.wfile = svc, io.BytesIO()
+                self.headers, self.command, self.path = {}, "POST", "/v1/chat/completions"
+                self.live = None
+            def _explicit_grammar(self, req, g, tools=None):
+                return g
+            def _open_live(self, *a, **kw):
+                pass
+            def _take_turn(self, *a, **kw):                      # the turn binds a replica of another dialect
+                self.svc.dialect = _D("new_fmt")
+            def _image_access(self):
+                return None
+            def _sse(self):
+                pass
+            def _client_cancel(self):
+                return threading.Event()
+            def _session_id(self, req):
+                return None
+            def _pin_session(self):
+                return False
+            def _session_date_kw(self, kw, req, session, *, pin: bool = True):
+                return kw, (lambda: None)
+            def _json(self, code, body):
+                pass
+
+        svc = _FakeSvc()
+        h = _H(svc)
+        with mock.patch("serve.handler_chat.openai_chunks", side_effect=lambda *a, **kw: (_ for _ in ())), \
+                mock.patch("serve.handler_chat.openai_collect", return_value={}):
+            h._openai({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64,
+                       "response_format": {"type": "json_object"}})
+        self.assertNotIn("old_fmt", svc.prepare_kw)              # the pre-rebind dialect's key is gone
+        self.assertTrue(svc.prepare_kw["new_fmt"])               # the bound dialect's key is passed
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -129,7 +129,7 @@ def note_peaks(router) -> None:
     """Raise every model's high-water marks to its figures now, counted as prom_entries counts them (a pool's
     replicas summed, the router's turns waiting for the model added); the telemetry sampler's tick, once a second."""
     for svc in router.services:
-        replicas = router.replicas_for(svc)
+        replicas = router.claimed_replicas(svc)
         stats = [r.slot_stats() for r in replicas]
         with router.cv:
             turns = sum(1 for t in router.queue if t.holds and t.svc is svc)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from serve.adapted import base_of
+from serve.adapted import base_of, on_replica
 from serve.router_pool import REPLICA_DETACHED, REPLICA_FAILED, REPLICA_LOADING
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
@@ -55,9 +55,10 @@ class RouterStatus:
                              for r in [base, *others]}
                 offsets = self._slot_offsets(svc)
         if base is None:                      # a pool with no claimed replica: the logical model's shell, unloaded
-            m = self._unloaded_metrics(svc, include_slots)
+            m = self._unloaded_metrics(svc_req, include_slots)
         elif svc_req is not svc:
-            m = svc_req.metrics(include_slots=True) if include_slots else svc_req.metrics()
+            m = (on_replica(svc_req, base).metrics(include_slots=True) if include_slots
+                 else on_replica(svc_req, base).metrics())
         else:
             m = base.metrics(include_slots=True) if include_slots else base.metrics()
         if base is not None and svc in self.pools:
@@ -216,18 +217,19 @@ class RouterStatus:
         base = self._report_base(svc)
         status = svc.v1_status() if base is None else base.v1_status()
         if svc in self.pools:
-            replicas = self.pools[svc]
             if base is None:                  # no claimed replica: the pool reports unloaded, with its own state
                 status["loaded"], status["loading"], status["asleep"] = False, False, False
                 status["concurrency"] = {"serving": 0, "requested": 0, "running": 0, "queued": 0, "preempted": 0}
                 status["pool"] = self.pool_status(svc)
                 return status
-            loaded = any(r.loaded() for r in replicas)
-            loading = any(r.loading or self.replica_state.get(r) == REPLICA_LOADING for r in replicas)
-            asleep = bool(loaded) and all(getattr(r.engine, "asleep", False) is True for r in replicas if r.loaded())
+            with self.cv:
+                claimed = self.claimed_replicas(svc)
+                states = {r: self.replica_state.get(r) for r in claimed}
+            loaded = any(r.loaded() for r in claimed)
+            loading = any(r.loading or states.get(r) == REPLICA_LOADING for r in claimed)
+            asleep = bool(loaded) and all(getattr(r.engine, "asleep", False) is True for r in claimed if r.loaded())
             status["loaded"], status["loading"], status["asleep"] = loaded, loading, asleep
-            serving_on = [r for r in replicas
-                          if self.replica_state.get(r) not in (REPLICA_DETACHED, REPLICA_FAILED) and r.loaded()]
+            serving_on = [r for r in claimed if r.loaded()]
             if serving_on:
                 sched = [r.scheduler() for r in serving_on]
                 serving = sum(max(1, int(getattr(r.engine, "batch", 0) or 0)) for r in serving_on)

@@ -1577,5 +1577,87 @@ class SlotAdmissionRegression(PoolBase):
             self.assertFalse(self.router._has_slot(turn))
 
 
+class Stage2Review(PoolBase):
+    """The Stage 2 review findings: `v1_status` excludes sleep-detached replicas, lifecycle ops refuse or defer while
+    a pool replica is draining or loading, and a candidate that fails to share its state ends cleanly."""
+
+    def test_v1_status_excludes_sleep_detached_replica(self):
+        self.load_all()
+        self.assertEqual(self.post("/v1/pool/detach", {"gpu": 0, "sleep": True})[0], 200)
+        self.assertTrue(self.e0.asleep)
+        # GPU 1 unloads through the regular path: the only loaded engine left is the sleep-detached GPU 0's
+        self.assertEqual(self.router.unload(self.primary), "unloaded")
+        self.assertFalse(self.e1.alive())
+        st = self.router.v1_status(self.primary)
+        self.assertFalse(st["loaded"])          # a detached, sleeping engine serves nothing
+        self.assertFalse(st["asleep"])
+        self.assertFalse(st["loading"])
+
+    def test_unload_pool_refuses_while_replica_draining_or_loading(self):
+        self.load_all()
+        for state in (REPLICA_DRAINING, REPLICA_LOADING):
+            self.router.replica_state[self.replica] = state
+            self.assertEqual(self.router._unload_pool(self.primary, self.primary, None), "busy", state)
+        self.router.replica_state[self.replica] = REPLICA_ACTIVE
+        self.assertEqual(self.router._unload_pool(self.primary, self.primary, None), "unloaded")
+
+    def test_sleep_control_refuses_while_replica_draining_or_loading(self):
+        self.load_all()
+        self.router.active[self.primary] = None
+        for state in (REPLICA_DRAINING, REPLICA_LOADING):
+            self.router.replica_state[self.replica] = state
+            self.assertEqual(self.router.sleep_control(wake=False), "busy", state)
+        self.router.replica_state[self.replica] = REPLICA_ACTIVE
+        self.assertEqual(self.router.sleep_control(wake=False), "asleep")
+
+    def test_next_swap_defers_while_pool_victim_replica_is_draining_or_loading(self):
+        e2 = PoolEngine(self.tok, "B-g2", self.events, model_path="/packs/B.basalt")
+        self.addCleanup(e2.release.set)
+        self.addCleanup(e2.gate.set)
+        self.addCleanup(e2.quit.set)
+        b = Service(e2, self.tok, ChatTemplate.from_file(TEMPLATE), model_name="B")
+        b.gpu_index, b.gpu_indices = 2, [2]
+        router = self.serve_inline(Router([self.primary, b],
+                                          pools={self.primary: [self.primary, self.replica]}, max_loaded=1))
+        router.load(self.primary)
+        router.active[self.primary] = None      # the loaded pool stands as a swap victim like any loaded model
+        with router.cv:
+            router.queue.append(Turn(b))        # B's turn ends the pool A: max_loaded=1, no shared card
+            self.assertEqual(router._next_swap(), (b, [self.primary]))    # clear: the swap starts
+            for state in (REPLICA_DRAINING, REPLICA_LOADING):
+                router.replica_state[self.replica] = state
+                self.assertIsNone(router._next_swap(), state)             # busy: the swap waits
+            router.replica_state[self.replica] = REPLICA_ACTIVE
+            self.assertEqual(router._next_swap(), (b, [self.primary]))
+            router.queue.clear()
+
+    def test_attach_share_model_state_failure_unloads_candidate_and_marks_failed(self):
+        self.router.pool_builder = self.builder
+        self.router.allow_dynamic_models = True
+        self.load_all()
+        self.assertEqual(self.post("/v1/pool/detach", {"gpu": 1})[0], 200)
+        orig_builder = self.builder
+
+        def sharing_builder(*args):
+            svc = orig_builder(*args)
+
+            def boom(_svc):
+                raise EngineDied("share boom")
+
+            svc.share_model_state = boom
+            return svc
+
+        self.router.pool_builder = sharing_builder
+        code, body = self.post("/v1/pool/attach", {"gpu": 1, "pack": V2})
+        self.assertEqual(code, 503, body)
+        self.assertIn("share boom", body["error"]["message"])
+        cand = self.built[-1]
+        self.assertFalse(cand["engine"].alive())                  # the candidate ended cleanly
+        self.assertIn(("end", cand["engine"].name), self.events)
+        self.assertEqual(self.states()[1], REPLICA_FAILED)
+        self.assertIn("share boom", self.router.pool_status(self.primary)["replicas"][1]["error"])
+        self.assertEqual(self.states()[0], REPLICA_ACTIVE)       # GPU 0 kept serving
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -59,6 +59,10 @@ class ChatRoutes:
         pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            fmt = req.get("response_format")
+            for key in pre_dialect.format_kwargs(fmt):
+                kw.pop(key, None)
+            kw.update(self.svc.dialect.format_kwargs(fmt))
             prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), orig_tools, req.get("tools"))
             self.svc.require_grammar(req.get("response_format"))
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
@@ -277,6 +281,10 @@ class ChatRoutes:
         pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            fmt = responses_api.text_format(req)
+            for key in pre_dialect.format_kwargs(fmt):
+                kw.pop(key, None)
+            kw.update(self.svc.dialect.format_kwargs(fmt))
             prompt_tools, tools, force = self.svc.chat_tools(choice, orig_tools, req.get("tools"))
             try:
                 self.svc.require_grammar(responses_api.text_format(req))
@@ -326,6 +334,9 @@ class ChatRoutes:
         pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            for key in pre_dialect.format_kwargs(response_format):
+                kw.pop(key, None)
+            kw.update(self.svc.dialect.format_kwargs(response_format))
             prompt_tools, tools, force = self.svc.chat_tools(choice, orig_tools, req.get("tools"))
             try:
                 self.svc.require_grammar(response_format)

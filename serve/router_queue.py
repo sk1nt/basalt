@@ -377,7 +377,7 @@ class RouterQueue:
         if head is None or self._unloading:
             return None
         victims = self._victims(head)
-        return None if any(self.busy[v] for v in victims) else (head, victims)
+        return None if any(self.busy[v] or self._pool_busy_ops(v) for v in victims) else (head, victims)
 
     def _run(self) -> None:
         while True:
