@@ -38,7 +38,8 @@ class ChatRoutes:
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         session = self._session_id(req)
-        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
+        orig_tools = tools
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), orig_tools, req.get("tools"))
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         self.svc.require_grammar(req.get("response_format"))
@@ -55,7 +56,14 @@ class ChatRoutes:
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req, session)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
+        pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
+        if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), orig_tools, req.get("tools"))
+            self.svc.require_grammar(req.get("response_format"))
+            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+                tools, req.get("tool_choice"), req.get("tools"), req.get("response_format"),
+                req.get("parallel_tool_calls") is not False), tools)
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         kw, commit_date = self._session_date_kw(kw, req, session)
@@ -217,8 +225,9 @@ class ChatRoutes:
             print("[server] warning: /v1/responses skipped compaction history it cannot decode", flush=True)
         tools, names, skipped = responses_api.request_tools(req)
         tools, choice = responses_api.allowed_tool_choice(req.get("tool_choice"), tools, names)
+        orig_tools = tools
         try:
-            prompt_tools, tools, force = self.svc.chat_tools(choice, tools, req.get("tools"))
+            prompt_tools, tools, force = self.svc.chat_tools(choice, orig_tools, req.get("tools"))
         except ValueError as e:
             raise ResponsesError(str(e), "tool_choice") from None
         kw = responses_api.template_kwargs(req)
@@ -265,7 +274,17 @@ class ChatRoutes:
         except ValueError as e:
             raise ResponsesError(str(e), "stop") from None
         self._open_live(responses_api.new_id("resp"), req, session)
+        pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
+        if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            prompt_tools, tools, force = self.svc.chat_tools(choice, orig_tools, req.get("tools"))
+            try:
+                self.svc.require_grammar(responses_api.text_format(req))
+            except ValueError as e:
+                raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+                tools, choice, req.get("tools"), responses_api.text_format(req),
+                req.get("parallel_tool_calls") is not False), tools)
         self.svc.load()
         kw, commit = self._session_date_kw(kw, req, session)
         try:
@@ -285,7 +304,8 @@ class ChatRoutes:
     def _anthropic(self, req):
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
         session = self._session_id(req)
-        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
+        orig_tools = tools
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), orig_tools, req.get("tools"))
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs
         kw.update(self.svc.dialect.format_kwargs(response_format))
@@ -303,7 +323,17 @@ class ChatRoutes:
         req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("msg_" + uuid.uuid4().hex[:24], req, session)
+        pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
+        if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            prompt_tools, tools, force = self.svc.chat_tools(choice, orig_tools, req.get("tools"))
+            try:
+                self.svc.require_grammar(response_format)
+            except ValueError as e:
+                raise ValueError(str(e).replace("response_format json_schema and json_object",
+                                                "output_config.format json_schema")) from None
+            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+                tools, choice, req.get("tools"), response_format, parallel), tools)
         self.svc.load()
         kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
