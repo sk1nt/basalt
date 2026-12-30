@@ -134,7 +134,7 @@ class RouterQueue:
                     # while a card that reads nothing has room
                     preferred = candidate
             turn.replica = least
-            if preferred is not None and self._affinity_takes(preferred, least, now):
+            if preferred is not None and self._affinity_takes(preferred, least, now, recent_by_replica):
                 turn.replica = preferred
             if turn.session:
                 if new_session:
@@ -289,7 +289,8 @@ class RouterQueue:
                     waits.append(delta)
         return max(0.05, min(min(waits, default=THERMAL_HOLD_POLL_S), THERMAL_HOLD_POLL_S))
 
-    def _affinity_takes(self, preferred, least, now: float | None = None) -> bool:
+    def _affinity_takes(self, preferred, least, now: float | None = None,
+                        recent_by_replica: collections.Counter | None = None) -> bool:
         """Whether the replica a session or a prompt head prefers takes the turn from the least loaded one. It does
         while it has a free slot; once it is full the turn goes to a sibling with room, and only when every replica
         is full does the queue on the warm cache keep the turn. A turn is granted only while some replica has room
@@ -312,6 +313,23 @@ class RouterQueue:
                 and self.in_flight[preferred] >= 1
                 and self.in_flight[least] == 0):
             return False
+        # Under --pool-spread, rebalance sticky sessions when one replica is carrying a
+        # multi-request pileup while a sibling has room (e.g. a brief burst on GPU 0 pinned
+        # all incoming subagents to GPU 1). Threshold >= 2 prevents ping-pong on balanced
+        # 2+2 workloads and keeps solo sessions sticky for KV cache reuse. The slot guard
+        # also protects asymmetric pools (e.g. "6,2"): a larger replica's share is not
+        # eroded toward a smaller sibling that merely has room.
+        if (self.pool_spread
+                and not least_blocked
+                and self._effective_slots(preferred) <= self._effective_slots(least)
+                and self.in_flight[least] < self._effective_slots(least)):
+            if self.in_flight[preferred] - self.in_flight[least] >= 2:
+                return False
+            if (recent_by_replica is not None
+                    and self.in_flight[preferred] >= 1
+                    and self.in_flight[preferred] >= self.in_flight[least]
+                    and recent_by_replica[preferred] - recent_by_replica[least] >= 2):
+                return False
         if self.in_flight[preferred] < self._effective_slots(preferred):
             return True
         return self.in_flight[least] >= self._effective_slots(least)

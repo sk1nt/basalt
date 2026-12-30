@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from unittest import mock
 
@@ -529,6 +530,156 @@ class PoolRouting(Base):
         self.assertIs(anon(14.0, "epsilon unique prompt 14.0"), primary)
         self.assertEqual(self.router.pool_anon_cursors[primary], 1)
         self.assertIs(anon(100.0, "zeta unique prompt 100"), primary)  # idle >= POOL_IDLE_RESET_S resets
+
+    def test_pool_spread_rebalances_four_sessions_pinned_to_one_gpu(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        self.router.pool_spread = True
+        primary.engine.batch = replica.engine.batch = 4
+
+        def pin(session):
+            key = hashlib.blake2b(session.encode(), digest_size=16).digest()
+            self.router.pool_sessions[primary][key] = replica
+            self.router.pool_session_seen[primary][key] = time.monotonic()
+
+        def join(session):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        for session in ("s1", "s2", "s3", "s4"):
+            pin(session)
+        turns = [join(session) for session in ("s1", "s2", "s3", "s4")]
+        landed = [t.replica for t in turns]
+        self.assertEqual(landed.count(primary), 2)
+        self.assertEqual(landed.count(replica), 2)
+        pinned = self.router.pool_sessions[primary]
+        self.assertEqual(sum(1 for rep in pinned.values() if rep is primary), 2)
+        self.assertEqual(sum(1 for rep in pinned.values() if rep is replica), 2)
+        for turn in turns:
+            self.router.leave(turn)
+
+        # No ping-pong once balanced 2+2: a session on primary with the replica idle stays sticky
+        # (recent diff 0 < 2 and in_flight diff 1 < 2).
+        s_on_primary = [session for session, turn in zip(("s1", "s2", "s3", "s4"), turns)
+                        if turn.replica is primary]
+        self.assertEqual(len(s_on_primary), 2)
+        first = join(s_on_primary[0])
+        self.assertIs(first.replica, primary)
+        self.assertEqual(self.router.in_flight[primary], 1)
+        self.assertEqual(self.router.in_flight[replica], 0)
+        second = join(s_on_primary[1])
+        self.assertIs(second.replica, primary)
+        self.router.leave(first)
+        self.router.leave(second)
+
+    def test_pool_spread_rebalances_two_sessions_pinned_to_one_gpu_while_sibling_idle(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        self.router.pool_spread = True
+        primary.engine.batch = replica.engine.batch = 4
+
+        def pin(session):
+            key = hashlib.blake2b(session.encode(), digest_size=16).digest()
+            self.router.pool_sessions[primary][key] = replica
+            self.router.pool_session_seen[primary][key] = time.monotonic()
+
+        def join(session):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        pin("s1")
+        pin("s2")
+        solo = join("s1")
+        self.assertIs(solo.replica, replica)   # solo stays sticky for KV cache reuse
+        self.assertEqual(self.router.in_flight[replica], 1)
+        self.assertEqual(self.router.in_flight[primary], 0)
+        spilled = join("s2")
+        self.assertIs(spilled.replica, primary)  # pileup: recent diff 2 >= 2 while primary is idle
+        self.router.leave(solo)
+        self.router.leave(spilled)
+
+        # A single solo session pinned to the replica stays sticky across sequential joins
+        # while primary is idle (recent diff 1 < 2, in_flight diff 0 < 2).
+        key = hashlib.blake2b("solo".encode(), digest_size=16).digest()
+        self.router.pool_sessions[primary][key] = replica
+        self.router.pool_session_seen[primary][key] = time.monotonic()
+        for _ in range(3):
+            solo = join("solo")
+            self.assertIs(solo.replica, replica)
+            self.assertEqual(self.router.in_flight[replica], 1)
+            self.assertEqual(self.router.in_flight[primary], 0)
+            self.router.leave(solo)
+
+    def test_pool_spread_rebalances_shared_session_pileup(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        self.router.pool_spread = True
+        primary.engine.batch = replica.engine.batch = 4
+
+        def join():
+            turn = self.router.join(primary, generation=True, session="shared")
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        turns = [join() for _ in range(4)]
+        landed = [t.replica for t in turns]
+        self.assertEqual(landed.count(primary), 2)
+        self.assertEqual(landed.count(replica), 2)
+        for turn in turns:
+            self.router.leave(turn)
+
+    def test_pool_spread_preserves_asymmetric_6_2_share(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        self.router.pool_spread = True
+        primary.engine.batch = 6
+        replica.engine.batch = 2
+
+        def pin(session, rep):
+            key = hashlib.blake2b(session.encode(), digest_size=16).digest()
+            self.router.pool_sessions[primary][key] = rep
+            self.router.pool_session_seen[primary][key] = time.monotonic()
+
+        for session in ("p1", "p2", "p3", "p4", "p5", "p6"):
+            pin(session, primary)
+        for session in ("r1", "r2"):
+            pin(session, replica)
+
+        def join(session):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        first = join("p1")
+        self.assertIs(first.replica, primary)
+        self.assertEqual((self.router.in_flight[primary], self.router.in_flight[replica]), (1, 0))
+
+        # p2 and p3 pile onto the larger replica while the smaller sibling sits idle: the
+        # spread guard must not erode the 6:2 share (sequentially that spill lands 5:3,
+        # concurrently 4:4).
+        turns, granted = {}, []
+
+        def pile(session):
+            turn = self.router.join(primary, generation=True, session=session)
+            granted.append(self.router.wait(turn, 5))
+            turns[session] = turn
+
+        threads = [threading.Thread(target=pile, args=(s,), daemon=True) for s in ("p2", "p3")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(sorted(turns), ["p2", "p3"])
+        self.assertTrue(all(granted))
+        self.assertIs(turns["p2"].replica, primary)
+        self.assertIs(turns["p3"].replica, primary)
+        pinned = self.router.pool_sessions[primary]
+        self.assertEqual(sum(1 for rep in pinned.values() if rep is primary), 6)
+        self.assertEqual(sum(1 for rep in pinned.values() if rep is replica), 2)
+        for turn in (first, turns["p2"], turns["p3"]):
+            self.router.leave(turn)
 
     def test_thermal_warm_steers_away_and_adds_small_backoff(self):
         primary = self.svcs["A"]
