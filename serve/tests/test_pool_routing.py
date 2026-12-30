@@ -488,7 +488,7 @@ class PoolRouting(Base):
         self.assertEqual(self.router.in_flight[primary], 0)
         self.assertEqual(self.router.thermal_backoff_until, {})
         with mock.patch("time.monotonic", return_value=100.0):
-            self.router._thermal_update({0: (40, ""), 1: (75, "")}, now=100.0)
+            self.router._thermal_update({0: (40, ""), 1: (79, "")}, now=100.0)
             turn = self.router.join(primary, generation=True, session="s1")
             self.assertTrue(self.router.wait(turn, 5))
             self.assertIs(turn.replica, primary)
@@ -533,12 +533,12 @@ class PoolRouting(Base):
     def test_thermal_warm_steers_away_and_adds_small_backoff(self):
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]
-        self.router._thermal_update({0: (75.0, ""), 1: (50.0, "")}, now=1000.0)
+        self.router._thermal_update({0: (79.0, ""), 1: (50.0, "")}, now=1000.0)
         turn = self.router.join(primary, generation=True, prefix="warm unique 1")
         self.assertTrue(self.router.wait(turn, 5))
         self.assertIs(turn.replica, replica)
         self.router.leave(turn)
-        self.router._thermal_update({0: (75.0, ""), 1: (75.0, "")}, now=1001.0)
+        self.router._thermal_update({0: (79.0, ""), 1: (79.0, "")}, now=1001.0)
         turn = self.router.join(primary, generation=True, prefix="warm unique 2")
         self.assertTrue(self.router.wait(turn, 5))
         self.assertIs(turn.replica, primary)
@@ -554,13 +554,13 @@ class PoolRouting(Base):
 
     def test_thermal_hot_pauses_and_resumes_with_hysteresis(self):
         primary = self.svcs["A"]
-        self.router._thermal_update({0: (79.0, ""), 1: (79.0, "")}, now=1000.0)
+        self.router._thermal_update({0: (83.0, ""), 1: (83.0, "")}, now=1000.0)
         turn = self.router.join(primary, generation=True, prefix="hot unique 1")
         self.assertEqual(turn.state, "waiting")
-        self.router._thermal_update({0: (74.0, ""), 1: (74.0, "")}, now=1001.0)
+        self.router._thermal_update({0: (78.0, ""), 1: (78.0, "")}, now=1001.0)
         self.assertEqual(self.router.thermal_state[0], "hot")
         self.assertEqual(turn.state, "waiting")
-        self.router._thermal_update({0: (72.0, ""), 1: (72.0, "")}, now=1002.0)
+        self.router._thermal_update({0: (76.0, ""), 1: (76.0, "")}, now=1002.0)
         self.assertEqual(self.router.thermal_state[0], "ok")
         self.assertTrue(self.router.wait(turn, 5))
         self.router.leave(turn)
@@ -572,7 +572,7 @@ class PoolRouting(Base):
         self.assertTrue(self.router.wait(turn, 5))
         self.assertIs(turn.replica, primary)
         self.router.leave(turn)
-        self.router._thermal_update({0: (79.0, ""), 1: (50.0, "")}, now=1000.0)
+        self.router._thermal_update({0: (83.0, ""), 1: (50.0, "")}, now=1000.0)
         turn = self.router.join(primary, generation=True, session="s1")
         self.assertTrue(self.router.wait(turn, 5))
         self.assertIs(turn.replica, replica)
@@ -582,28 +582,36 @@ class PoolRouting(Base):
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]
         with mock.patch.object(self.router, "pool_detach") as detach:
-            self.router._thermal_update({0: (50.0, ""), 1: (83.0, "")}, now=1000.0)
+            self.router._thermal_update({0: (50.0, ""), 1: (87.0, "")}, now=1000.0)
             self.assertEqual(self.router.thermal_state[1], "hot")
             detach.assert_not_called()
-            self.router._thermal_update({0: (50.0, ""), 1: (83.0, "")}, now=1005.0)
+            self.router._thermal_update({0: (50.0, ""), 1: (87.0, "")}, now=1005.0)
             self.assertEqual(self.router.thermal_state[1], "critical")
             detach.assert_called_once_with(primary, 1, wait=False)
             detach.reset_mock()
             self.router.replica_state[primary] = REPLICA_DETACHED
-            self.router._thermal_update({1: (83.0, "")}, now=2000.0)
-            self.router._thermal_update({1: (83.0, "")}, now=2005.0)
+            self.router._thermal_update({1: (87.0, "")}, now=2000.0)
+            self.router._thermal_update({1: (87.0, "")}, now=2005.0)
             self.assertEqual(self.router.thermal_state[1], "critical")
             detach.assert_not_called()
 
     def test_pool_status_reports_thermal_fields(self):
         primary = self.svcs["A"]
-        self.router._thermal_update({0: (75.0, ""), 1: (50.0, "")}, now=1000.0)
+        self.router._thermal_update({0: (79.0, ""), 1: (50.0, "")}, now=1000.0)
         self.router.thermal_backoff_until[0] = time.monotonic() + 2.0
         row = self.router.pool_status(primary)["replicas"][0]
-        self.assertEqual(row["temp_c"], 75.0)
+        self.assertEqual(row["temp_c"], 79.0)
         self.assertEqual(row["thermal_state"], "warm")
         self.assertGreater(row["backoff_s"], 0)
         self.assertLessEqual(row["backoff_s"], 2.0)
+
+    def test_thermal_75c_stays_ok_for_power_guard(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        replica.engine.batch = 2
+        self.router._thermal_update({0: (50.0, ""), 1: (75.0, "")}, now=1000.0)
+        self.assertEqual(self.router.thermal_state.get(1, "ok"), "ok")
+        self.assertEqual(self.router._effective_slots(replica), replica.engine.batch)
 
     def test_uneven_pool_6_2_shifts_75pct_load_to_gpu0(self):
         self.router.pool_spread = True
